@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useMemo, useEffect } from "react";
-import * as XLSX from "xlsx";
+import * as XLSX from "xlsx-js-style";
 import {
   FiDownload,
   FiFileText,
@@ -21,12 +21,13 @@ import {
   FiX,
   FiRefreshCw,
   FiLoader,
+  FiAlertTriangle,
+  FiGrid,
 } from "react-icons/fi";
 import type { Payment as ServicePayment } from "@/services/payment";
+import { getUnpaidBillsReport } from "@/services/billing";
+import { getAllApplications } from "@/services/application";
 
-// ============================================================================
-// Types
-// ============================================================================
 type Payment = ServicePayment;
 
 interface CustomerInfo {
@@ -36,6 +37,10 @@ interface CustomerInfo {
   applicationId: string;
   buildingId?: string;
   buildingName?: string;
+  unitNumber?: string;
+  tower?: string;
+  floor?: string;
+  address?: string | any;
 }
 
 interface PaymentGroup {
@@ -49,6 +54,10 @@ interface PaymentGroup {
   lastPaymentDate: string;
   firstPaymentDate: string;
   hasPendingPayments: boolean;
+  isDisconnected?: boolean;
+  serviceStatus?: string;
+  applicationStatus?: string;
+  _fetchedApplication?: any;
 }
 
 interface Building {
@@ -68,6 +77,8 @@ interface PaymentReportProps {
   paymentTypeFilter: string;
 }
 
+export type PerBuildingFeeType = "regular" | "pro_rated" | "installation";
+
 interface ExportOptions {
   title: string;
   companyName: string;
@@ -83,17 +94,21 @@ interface ExportOptions {
   showBuildingBreakdown: boolean;
   showPaymentTypeBreakdown: boolean;
   showCustomerSummary: boolean;
+  showUnitNumber: boolean;
   showRegularFeeSection: boolean;
   showInstallationFeeSection: boolean;
   showProRatedFeeSection: boolean;
   showOtherFeesSection: boolean;
   showFooter: boolean;
   footerText: string;
+  showPerBuildingSummary: boolean;
+  perBuildingExportIds: string[];
+  perBuildingFeeTypes: PerBuildingFeeType[];
+  perBuildingMonths: string[];
+  exportStartDate: string;
+  exportEndDate: string;
 }
 
-// ============================================================================
-// Default Export Options
-// ============================================================================
 const defaultExportOptions: ExportOptions = {
   title: "Payment Report",
   companyName: "Misterfyber Network Corporation",
@@ -109,6 +124,7 @@ const defaultExportOptions: ExportOptions = {
   showBuildingBreakdown: true,
   showPaymentTypeBreakdown: true,
   showCustomerSummary: true,
+  showUnitNumber: true,
   showRegularFeeSection: true,
   showInstallationFeeSection: true,
   showProRatedFeeSection: true,
@@ -116,19 +132,26 @@ const defaultExportOptions: ExportOptions = {
   showFooter: true,
   footerText:
     "This report was generated automatically by Misterfyber Payment Management System.",
+  showPerBuildingSummary: false,
+  perBuildingExportIds: [],
+  perBuildingFeeTypes: ["regular", "pro_rated", "installation"],
+  perBuildingMonths: [],
+  exportStartDate: "",
+  exportEndDate: "",
 };
 
-// ============================================================================
-// Helpers
-// ============================================================================
 function formatCurrency(amount: number): string {
-  return `₱${(amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `₱${(amount || 0).toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 }
-
 function formatCurrencyExcel(amount: number): string {
-  return `₱${(amount || 0).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `₱${(amount || 0).toLocaleString("en-PH", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 }
-
 function formatShortDate(dateStr: string): string {
   if (!dateStr) return "-";
   const date = new Date(dateStr);
@@ -138,26 +161,43 @@ function formatShortDate(dateStr: string): string {
     year: "numeric",
   });
 }
-
 function formatMonthYear(date: Date): string {
-  return date.toLocaleDateString("en-PH", {
-    month: "long",
-    year: "numeric",
-  });
+  return date.toLocaleDateString("en-PH", { month: "long", year: "numeric" });
+}
+
+function isGroupDisconnected(group: PaymentGroup): boolean {
+  if (!group) return false;
+  if (group.isDisconnected === true) return true;
+  if ((group.serviceStatus || "").toLowerCase() === "disconnected") return true;
+  if ((group.applicationStatus || "").toLowerCase() === "disconnected")
+    return true;
+
+  for (const p of group.payments || []) {
+    const app = (p as any).application;
+    if (app) {
+      if ((app.status || "").toLowerCase() === "disconnected") return true;
+      if ((app.serviceStatus || "").toLowerCase() === "disconnected")
+        return true;
+    }
+    const appId = (p as any).applicationId;
+    if (appId && typeof appId === "object") {
+      if ((appId.status || "").toLowerCase() === "disconnected") return true;
+      if ((appId.serviceStatus || "").toLowerCase() === "disconnected")
+        return true;
+    }
+  }
+  return false;
 }
 
 function resolvePaymentType(payment: Payment): string {
   const billing = payment.billingId as any;
-
   if (billing?.isInstallationBill === true) return "installation";
   if (billing?.installationFee && billing.installationFee > 0)
     return "installation";
   if (billing?.isProRated === true) return "pro_rated";
-
   if (payment.paymentType === "pro_rated") return "pro_rated";
   if (payment.paymentType === "installation") return "installation";
   if (payment.paymentType === "subscription") return "subscription";
-
   return "subscription";
 }
 
@@ -181,26 +221,152 @@ function getBillingDate(payment: Payment): Date {
   if (billingPeriod?.start) return new Date(billingPeriod.start);
   return new Date(payment.createdAt);
 }
-
 function getBillingMonthKey(payment: Payment): string {
   const billingDate = getBillingDate(payment);
   const year = billingDate.getFullYear();
   const month = (billingDate.getMonth() + 1).toString().padStart(2, "0");
   return `${year}-${month}`;
 }
-
 function formatMonthLabel(monthKey: string): string {
-  if (monthKey === "unknown") return "Unknown Period";
+  if (monthKey === "unknown" || monthKey === "Unknown") return "Unknown Period";
   const [year, month] = monthKey.split("-");
+  if (!year || !month) return monthKey;
   const date = new Date(parseInt(year), parseInt(month) - 1, 1);
-  return date.toLocaleDateString("en-PH", {
-    month: "long",
-    year: "numeric",
-  });
+  return date.toLocaleDateString("en-PH", { month: "long", year: "numeric" });
 }
-
 function toSheetName(name: string): string {
   return name.replace(/[\\\/\?\*\[\]:]/g, "").substring(0, 31);
+}
+
+function getUnitNumber(group: any, fallback = "—"): string {
+  if (!group) return fallback;
+
+  const extractFullLocation = (obj: any): string | null => {
+    if (!obj) return null;
+
+    const tower = obj.tower ? String(obj.tower).trim() : "";
+    const floor = obj.floor ? String(obj.floor).trim() : "";
+    const unit = obj.unitNumber
+      ? String(obj.unitNumber).trim()
+      : obj.unit
+        ? String(obj.unit).trim()
+        : "";
+    const room = obj.roomNumber
+      ? String(obj.roomNumber).trim()
+      : obj.room
+        ? String(obj.room).trim()
+        : "";
+    const unitNo = obj.unitNo ? String(obj.unitNo).trim() : "";
+    const floorNo = obj.floorNo ? String(obj.floorNo).trim() : "";
+
+    const parts = [];
+    if (tower) parts.push(tower);
+    if (floor || floorNo) parts.push(`Flr ${floor || floorNo}`);
+    if (unit || unitNo || room) parts.push(`Unit ${unit || unitNo || room}`);
+
+    if (parts.length > 0) return parts.join(" - ");
+
+    const addressFields = [
+      "address",
+      "fullAddress",
+      "location",
+      "installationAddress",
+      "completeAddress",
+    ];
+    for (const field of addressFields) {
+      if (obj[field]) {
+        if (typeof obj[field] === "string") {
+          const match = obj[field].match(
+            /(Unit|Floor|Rm|Room|Blk|Lot|Bldg|Tower|Phase)\s*[A-Za-z0-9-]+/i,
+          );
+          if (match) return match[0];
+          return obj[field];
+        } else if (typeof obj[field] === "object") {
+          const nested = extractFullLocation(obj[field]);
+          if (nested) return nested;
+        }
+      }
+    }
+    return null;
+  };
+
+  if (group._fetchedApplication) {
+    const found = extractFullLocation(group._fetchedApplication);
+    if (found) return found;
+  }
+
+  let found = extractFullLocation(group.customerInfo);
+  if (found) return found;
+
+  found = extractFullLocation(group);
+  if (found) return found;
+
+  if (group.payments && Array.isArray(group.payments)) {
+    for (const p of group.payments) {
+      found = extractFullLocation(p);
+      if (found) return found;
+      if (p.billingId) {
+        found = extractFullLocation(p.billingId);
+        if (found) return found;
+      }
+      if (p.application) {
+        found = extractFullLocation(p.application);
+        if (found) return found;
+      }
+      if (p.applicationId && typeof p.applicationId === "object") {
+        found = extractFullLocation(p.applicationId);
+        if (found) return found;
+      }
+      if (p.userId && typeof p.userId === "object") {
+        found = extractFullLocation(p.userId);
+        if (found) return found;
+      }
+    }
+  }
+
+  return fallback;
+}
+
+function getBuildingName(group: any, fallback = ""): string {
+  if (!group) return fallback;
+  if (group._fetchedApplication?.buildingName)
+    return group._fetchedApplication.buildingName;
+  if (group.customerInfo?.buildingName) return group.customerInfo.buildingName;
+  if (group.buildingName) return group.buildingName;
+  if (group.payments && group.payments.length > 0) {
+    for (const p of group.payments) {
+      if (p.buildingName) return p.buildingName;
+      if (p.application?.buildingName) return p.application.buildingName;
+      if (
+        p.applicationId &&
+        typeof p.applicationId === "object" &&
+        (p.applicationId as any).buildingName
+      ) {
+        return (p.applicationId as any).buildingName;
+      }
+      if (
+        p.userId &&
+        typeof p.userId === "object" &&
+        (p.userId as any).buildingName
+      ) {
+        return (p.userId as any).buildingName;
+      }
+    }
+  }
+  return fallback;
+}
+
+function getPaymentStatus(payment: any): "paid" | "pending" | "other" {
+  const status = (payment.status || "").toLowerCase();
+  if (status === "completed" || status === "paid") return "paid";
+  if (
+    status === "pending" ||
+    status === "processing" ||
+    status === "pending_confirmation"
+  )
+    return "pending";
+  if (payment.paymentDetails?.isFree === true) return "paid";
+  return "other";
 }
 
 function groupMatchesBuilding(
@@ -209,56 +375,762 @@ function groupMatchesBuilding(
   selectedBuildingName: string,
 ): boolean {
   if (!buildingFilter) return true;
-
   if (group.customerInfo.buildingId === buildingFilter) return true;
-
   if (
     selectedBuildingName &&
-    group.customerInfo.buildingName &&
-    group.customerInfo.buildingName.trim().toLowerCase() ===
+    getBuildingName(group, "") &&
+    getBuildingName(group, "").trim().toLowerCase() ===
       selectedBuildingName.trim().toLowerCase()
   ) {
     return true;
   }
-
   return group.payments.some((p: any) => {
     if (p.buildingId === buildingFilter) return true;
-
+    if (p.buildingName === selectedBuildingName) return true;
     if (p.userId && typeof p.userId === "object") {
       if (p.userId.buildingId === buildingFilter) return true;
-      if (
-        selectedBuildingName &&
-        p.userId.buildingName &&
-        p.userId.buildingName.trim().toLowerCase() ===
-          selectedBuildingName.trim().toLowerCase()
-      )
-        return true;
+      if (p.userId.buildingName === selectedBuildingName) return true;
     }
-
     if (p.applicationId && typeof p.applicationId === "object") {
       if (p.applicationId.buildingId === buildingFilter) return true;
-      if (
-        selectedBuildingName &&
-        p.applicationId.buildingName &&
-        p.applicationId.buildingName.trim().toLowerCase() ===
-          selectedBuildingName.trim().toLowerCase()
-      )
-        return true;
+      if (p.applicationId.buildingName === selectedBuildingName) return true;
     }
-
-    if (p.billingId && typeof p.billingId === "object") {
-      if (p.billingId.buildingId === buildingFilter) return true;
-    }
-
     return false;
   });
 }
 
-// ============================================================================
-// Component
-// ============================================================================
+// ==================== PER-BUILDING SUMMARY HELPERS ====================
+interface PerBuildingMonthRow {
+  monthKey: string;
+  monthLabel: string;
+  regularBilled: number;
+  regularPaid: number;
+  regularCollected: number;
+  prorateBilled: number;
+  proratePaid: number;
+  prorateCollected: number;
+  installationBilled: number;
+  installationPaid: number;
+  installationCollected: number;
+  totalBilled: number;
+  totalPaid: number;
+  totalCollection: number;
+  customerCount: number;
+  pendingAmount: number;
+}
+
+interface PerBuildingSummary {
+  buildingName: string;
+  totalSubscribers: number;
+  activeBilled: number;
+  totalCollected: number;
+  months: PerBuildingMonthRow[];
+  grand: PerBuildingMonthRow;
+  latestMonthLabel: string;
+  feeTypes: PerBuildingFeeType[];
+  rawGroups: PaymentGroup[];
+}
+
+function buildPerBuildingSummary(
+  groups: PaymentGroup[],
+  feeTypes: PerBuildingFeeType[] = [],
+  filterMonths: string[] = [],
+): PerBuildingSummary[] {
+  const byBuilding = new Map<string, PaymentGroup[]>();
+  for (const g of groups) {
+    const bName = getBuildingName(g, "Unassigned");
+    if (!byBuilding.has(bName)) byBuilding.set(bName, []);
+    byBuilding.get(bName)!.push(g);
+  }
+
+  const result: PerBuildingSummary[] = [];
+  for (const [buildingName, bGroups] of byBuilding.entries()) {
+    const subs = new Set<string>();
+    bGroups.forEach((g) => {
+      if (g.isDisconnected) return;
+      const cid =
+        g.customerInfo.applicationId !== "—"
+          ? g.customerInfo.applicationId
+          : g.customerInfo.email;
+      subs.add(cid);
+    });
+
+    const monthMap = new Map<string, PerBuildingMonthRow>();
+    const activeByMonth = new Map<string, Set<string>>();
+    const filterMonthsSet = new Set(filterMonths);
+
+    for (const g of bGroups) {
+      const cid =
+        g.customerInfo.applicationId !== "—"
+          ? g.customerInfo.applicationId
+          : g.customerInfo.email;
+
+      for (const p of g.payments) {
+        const monthKey = getBillingMonthKey(p);
+        if (filterMonthsSet.size > 0 && !filterMonthsSet.has(monthKey))
+          continue;
+
+        const type = resolvePaymentType(p);
+        const isRegular =
+          type === "subscription" && feeTypes.includes("regular");
+        const isProrate =
+          type === "pro_rated" && feeTypes.includes("pro_rated");
+        const isInstallation =
+          type === "installation" && feeTypes.includes("installation");
+        if (!isRegular && !isProrate && !isInstallation) continue;
+
+        if (!monthMap.has(monthKey)) {
+          monthMap.set(monthKey, {
+            monthKey,
+            monthLabel: formatMonthLabel(monthKey),
+            regularBilled: 0,
+            regularPaid: 0,
+            regularCollected: 0,
+            prorateBilled: 0,
+            proratePaid: 0,
+            prorateCollected: 0,
+            installationBilled: 0,
+            installationPaid: 0,
+            installationCollected: 0,
+            totalBilled: 0,
+            totalPaid: 0,
+            totalCollection: 0,
+            customerCount: 0,
+            pendingAmount: 0,
+          });
+        }
+        const m = monthMap.get(monthKey)!;
+
+        if (!activeByMonth.has(monthKey))
+          activeByMonth.set(monthKey, new Set());
+        activeByMonth.get(monthKey)!.add(cid);
+
+        const isPaid = getPaymentStatus(p) === "paid";
+        const isPending = getPaymentStatus(p) === "pending";
+        const amt = p.amount || 0;
+
+        if (isRegular) {
+          m.regularBilled += 1;
+          if (isPaid) {
+            m.regularPaid += 1;
+            m.regularCollected += amt;
+          }
+        } else if (isProrate) {
+          m.prorateBilled += 1;
+          if (isPaid) {
+            m.proratePaid += 1;
+            m.prorateCollected += amt;
+          }
+        } else if (isInstallation) {
+          m.installationBilled += 1;
+          if (isPaid) {
+            m.installationPaid += 1;
+            m.installationCollected += amt;
+          }
+        }
+        m.totalBilled += 1;
+        if (isPaid) {
+          m.totalPaid += 1;
+          m.totalCollection += amt;
+        }
+        if (isPending) {
+          m.pendingAmount += amt;
+        }
+      }
+    }
+
+    for (const m of monthMap.values())
+      m.customerCount = activeByMonth.get(m.monthKey)?.size || 0;
+    const months = Array.from(monthMap.values()).sort((a, b) =>
+      a.monthKey.localeCompare(b.monthKey),
+    );
+    const filteredMonths =
+      filterMonthsSet.size > 0
+        ? months.filter((m) => filterMonthsSet.has(m.monthKey))
+        : months;
+
+    const latestMonthKey =
+      filteredMonths.length > 0
+        ? filteredMonths[filteredMonths.length - 1].monthKey
+        : "";
+    const latestMonthLabel = latestMonthKey
+      ? formatMonthLabel(latestMonthKey)
+      : "";
+    const activeBilled = latestMonthKey
+      ? activeByMonth.get(latestMonthKey)?.size || 0
+      : 0;
+
+    const grand: PerBuildingMonthRow = {
+      monthKey: "TOTAL",
+      monthLabel: "TOTAL / OVERALL",
+      regularBilled: 0,
+      regularPaid: 0,
+      regularCollected: 0,
+      prorateBilled: 0,
+      proratePaid: 0,
+      prorateCollected: 0,
+      installationBilled: 0,
+      installationPaid: 0,
+      installationCollected: 0,
+      totalBilled: 0,
+      totalPaid: 0,
+      totalCollection: 0,
+      customerCount: 0,
+      pendingAmount: 0,
+    };
+
+    for (const m of filteredMonths) {
+      grand.regularBilled += m.regularBilled;
+      grand.regularPaid += m.regularPaid;
+      grand.regularCollected += m.regularCollected;
+      grand.prorateBilled += m.prorateBilled;
+      grand.proratePaid += m.proratePaid;
+      grand.prorateCollected += m.prorateCollected;
+      grand.installationBilled += m.installationBilled;
+      grand.installationPaid += m.installationPaid;
+      grand.installationCollected += m.installationCollected;
+      grand.totalBilled += m.totalBilled;
+      grand.totalPaid += m.totalPaid;
+      grand.totalCollection += m.totalCollection;
+      grand.customerCount += m.customerCount;
+      grand.pendingAmount += m.pendingAmount;
+    }
+
+    let feeFilteredCollected = 0;
+    if (feeTypes.includes("regular"))
+      feeFilteredCollected += grand.regularCollected;
+    if (feeTypes.includes("pro_rated"))
+      feeFilteredCollected += grand.prorateCollected;
+    if (feeTypes.includes("installation"))
+      feeFilteredCollected += grand.installationCollected;
+
+    result.push({
+      buildingName,
+      totalSubscribers: subs.size,
+      activeBilled,
+      totalCollected: feeFilteredCollected,
+      months: filteredMonths,
+      grand,
+      latestMonthLabel,
+      feeTypes,
+      rawGroups: bGroups,
+    });
+  }
+  return result.sort((a, b) => a.buildingName.localeCompare(b.buildingName));
+}
+
+// ==================== SHEET BUILDERS ====================
+
+// ✅ FIXED SUMMARY SHEET — uses month keys from the summary data itself
+function buildCombinedSummarySheet(
+  wb: XLSX.WorkBook,
+  summaries: PerBuildingSummary[],
+  feeTypes: PerBuildingFeeType[],
+  allMonths: string[],
+  dateStr: string,
+  nowYear: number,
+  companyName: string,
+  reportTitle: string,
+  stats: any,
+) {
+  const summaryData: any[][] = [];
+
+  // ---- HEADER ----
+  summaryData.push([companyName.toUpperCase()]);
+  summaryData.push([reportTitle.toUpperCase()]);
+  summaryData.push([]);
+  summaryData.push([`Generated on: ${dateStr}`]);
+
+  if (stats.disconnectedCount > 0) {
+    summaryData.push([
+      `⚠ ${stats.disconnectedCount} disconnected customer(s) excluded.`,
+    ]);
+  }
+  summaryData.push([]);
+
+  // ---- SUMMARY OVERVIEW ----
+  const summaryOverviewTitleRow = summaryData.length;
+  summaryData.push(["SUMMARY OVERVIEW", ""]);
+  const summaryOverviewHeaderRow = summaryData.length;
+  summaryData.push(["Metric", "Value"]);
+  summaryData.push(["Total Customers", stats.totalCustomers]);
+  summaryData.push(["Total Transactions", stats.totalTransactions]);
+  summaryData.push(["Total Paid", formatCurrencyExcel(stats.totalPaid)]);
+  summaryData.push(["Grand Total", formatCurrencyExcel(stats.totalOverall)]);
+
+  summaryData.push([]);
+
+  // ---- BUILDING MONTHLY COLLECTION ----
+  const buildingTitleRow = summaryData.length;
+  summaryData.push(["BUILDING MONTHLY COLLECTION"]);
+
+  // Build header: one column per month
+  const headerRow: any[] = ["Building Name"];
+  allMonths.forEach((mKey) => {
+    headerRow.push(`${formatMonthLabel(mKey)}`);
+  });
+  headerRow.push("Total Paid", "Grand Total");
+  const headerRowIndex = summaryData.length;
+  summaryData.push(headerRow);
+
+  let totalOverallPaid = 0;
+  let totalOverallGrand = 0;
+
+  summaries.forEach((s) => {
+    const row: any[] = [s.buildingName];
+    let rowTotalPaid = 0;
+
+    allMonths.forEach((mKey) => {
+      const paidData = s.months.find((m) => m.monthKey === mKey);
+      const paidAmt = paidData ? paidData.totalCollection : 0;
+
+      row.push(formatCurrencyExcel(paidAmt));
+      rowTotalPaid += paidAmt;
+    });
+
+    row.push(formatCurrencyExcel(rowTotalPaid));
+    row.push(formatCurrencyExcel(rowTotalPaid));
+    summaryData.push(row);
+
+    totalOverallPaid += rowTotalPaid;
+    totalOverallGrand += rowTotalPaid;
+  });
+
+  // Grand Total Row
+  const grandTotalRow: any[] = ["GRAND TOTAL"];
+  allMonths.forEach(() => {
+    grandTotalRow.push("");
+  });
+  grandTotalRow.push(formatCurrencyExcel(totalOverallPaid));
+  grandTotalRow.push(formatCurrencyExcel(totalOverallGrand));
+  summaryData.push(grandTotalRow);
+
+  // Footer Rows
+  summaryData.push([]);
+  summaryData.push([]);
+  summaryData.push([
+    "This report was generated automatically by Misterfyber Payment Management System.",
+  ]);
+  summaryData.push([`© ${nowYear} ${companyName}. All rights reserved.`]);
+
+  // Create Sheet
+  const ws = XLSX.utils.aoa_to_sheet(summaryData);
+  const lastColIndex = headerRow.length - 1;
+
+  // ✅ FIX: dynamic merges
+  ws["!merges"] = [
+    { s: { r: 0, c: 0 }, e: { r: 0, c: lastColIndex } },
+    { s: { r: 1, c: 0 }, e: { r: 1, c: lastColIndex } },
+    {
+      s: { r: summaryOverviewTitleRow, c: 0 },
+      e: { r: summaryOverviewTitleRow, c: lastColIndex },
+    },
+    {
+      s: { r: buildingTitleRow, c: 0 },
+      e: { r: buildingTitleRow, c: lastColIndex },
+    },
+    {
+      s: { r: summaryData.length - 2, c: 0 },
+      e: { r: summaryData.length - 2, c: lastColIndex },
+    },
+    {
+      s: { r: summaryData.length - 1, c: 0 },
+      e: { r: summaryData.length - 1, c: lastColIndex },
+    },
+  ];
+
+  // Styling
+  const range = XLSX.utils.decode_range(ws["!ref"] || "A1");
+  const grandTotalRowIndex = summaryData.length - 4;
+
+  for (let R = range.s.r; R <= range.e.r; ++R) {
+    for (let C = range.s.c; C <= range.e.c; ++C) {
+      const cell = XLSX.utils.encode_cell({ r: R, c: C });
+      if (!ws[cell]) continue;
+
+      ws[cell].s = {
+        font: { name: "Calibri", sz: 11 },
+        alignment: { vertical: "center" },
+      };
+
+      if (R === 0) {
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 16,
+            bold: true,
+            color: { rgb: "FFFFFF" },
+          },
+          fill: { fgColor: { rgb: "1F3864" } },
+          alignment: { horizontal: "center", vertical: "center" },
+        };
+      } else if (R === 1) {
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 14,
+            bold: true,
+            color: { rgb: "FFFFFF" },
+          },
+          fill: { fgColor: { rgb: "2563EB" } },
+          alignment: { horizontal: "center", vertical: "center" },
+        };
+      } else if (R === summaryOverviewTitleRow || R === buildingTitleRow) {
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 12,
+            bold: true,
+            color: { rgb: "1E40AF" },
+          },
+          fill: { fgColor: { rgb: "DBEAFE" } },
+          alignment: { horizontal: "left", vertical: "center" },
+        };
+      } else if (
+        R >= summaryOverviewHeaderRow &&
+        R <= summaryOverviewHeaderRow + 4
+      ) {
+        const isEven = (R - summaryOverviewHeaderRow) % 2 === 0;
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 11,
+            bold: R === summaryOverviewHeaderRow || C === 1,
+          },
+          fill:
+            R === summaryOverviewHeaderRow
+              ? { fgColor: { rgb: "F1F5F9" } }
+              : isEven
+                ? { fgColor: { rgb: "F8FAFC" } }
+                : undefined,
+          alignment: { horizontal: C === 0 ? "left" : "right" },
+          border: { bottom: { style: "thin", color: { rgb: "E2E8F0" } } },
+        };
+      } else if (R === headerRowIndex) {
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 10,
+            bold: true,
+            color: { rgb: "FFFFFF" },
+          },
+          fill: { fgColor: { rgb: "1F3864" } },
+          alignment: {
+            horizontal: "center",
+            vertical: "center",
+            wrapText: true,
+          },
+          border: {
+            top: { style: "thin", color: { rgb: "1F3864" } },
+            bottom: { style: "thin", color: { rgb: "1F3864" } },
+            left: { style: "thin", color: { rgb: "D1D5DB" } },
+            right: { style: "thin", color: { rgb: "D1D5DB" } },
+          },
+        };
+      } else if (R === grandTotalRowIndex) {
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 11,
+            bold: true,
+            color: { rgb: "166534" },
+          },
+          fill: { fgColor: { rgb: "DCFCE7" } },
+          alignment: { horizontal: C === 0 ? "left" : "right" },
+          border: {
+            top: { style: "thin", color: { rgb: "16A34A" } },
+            bottom: { style: "double", color: { rgb: "16A34A" } },
+            left: { style: "thin", color: { rgb: "16A34A" } },
+            right: { style: "thin", color: { rgb: "16A34A" } },
+          },
+        };
+      } else if (R > headerRowIndex && R < grandTotalRowIndex) {
+        const isCur =
+          typeof ws[cell].v === "string" && ws[cell].v.includes("₱");
+        ws[cell].s = {
+          font: { name: "Calibri", sz: 11 },
+          alignment: {
+            horizontal: C === 0 ? "left" : isCur ? "right" : "center",
+          },
+          border: {
+            top: { style: "thin", color: { rgb: "E2E8F0" } },
+            bottom: { style: "thin", color: { rgb: "E2E8F0" } },
+            left: { style: "thin", color: { rgb: "E2E8F0" } },
+            right: { style: "thin", color: { rgb: "E2E8F0" } },
+          },
+        };
+      } else if (R > grandTotalRowIndex) {
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 10,
+            italic: true,
+            color: { rgb: "64748B" },
+          },
+          alignment: { horizontal: "left" },
+        };
+      }
+    }
+  }
+
+  // Column Widths
+  const colWidths = [{ wch: 30 }];
+  allMonths.forEach(() => {
+    colWidths.push({ wch: 18 });
+  });
+  colWidths.push({ wch: 18 }, { wch: 18 });
+  ws["!cols"] = colWidths;
+
+  XLSX.utils.book_append_sheet(wb, ws, "Summary");
+}
+
+// ✅ INDIVIDUAL BUILDING SHEET
+function appendIndividualBuildingSheet(
+  wb: XLSX.WorkBook,
+  s: PerBuildingSummary,
+  feeTypes: PerBuildingFeeType[],
+) {
+  const includeRegular = feeTypes.includes("regular");
+  const includeProrate = feeTypes.includes("pro_rated");
+  const includeInstallation = feeTypes.includes("installation");
+
+  const data: any[][] = [];
+  data.push([`${s.buildingName.toUpperCase()} - MONTHLY COLLECTION SUMMARY`]);
+  data.push([]);
+
+  const mHeaders: string[] = ["Month", "Customers"];
+  if (includeRegular) mHeaders.push("Regular");
+  if (includeProrate) mHeaders.push("Prorate");
+  if (includeInstallation) mHeaders.push("Installation");
+  mHeaders.push("Total Collected");
+  const monthlyHeaderIndex = data.length;
+  data.push(mHeaders);
+
+  s.months.forEach((m) => {
+    const row: any[] = [m.monthLabel, m.customerCount];
+    if (includeRegular) row.push(formatCurrencyExcel(m.regularCollected));
+    if (includeProrate) row.push(formatCurrencyExcel(m.prorateCollected));
+    if (includeInstallation)
+      row.push(formatCurrencyExcel(m.installationCollected));
+    row.push(formatCurrencyExcel(m.totalCollection));
+    data.push(row);
+  });
+
+  const grandRow: any[] = ["GRAND TOTAL", s.totalSubscribers];
+  if (includeRegular)
+    grandRow.push(formatCurrencyExcel(s.grand.regularCollected));
+  if (includeProrate)
+    grandRow.push(formatCurrencyExcel(s.grand.prorateCollected));
+  if (includeInstallation)
+    grandRow.push(formatCurrencyExcel(s.grand.installationCollected));
+  grandRow.push(formatCurrencyExcel(s.totalCollected));
+  const monthlyGrandRowIndex = data.length;
+  data.push(grandRow);
+
+  data.push([]);
+  data.push([]);
+
+  const customerSectionTitleRow = data.length;
+  data.push([`${s.buildingName.toUpperCase()} - CUSTOMER BREAKDOWN`]);
+  data.push([]);
+
+  const cHeaders: string[] = [
+    "Month",
+    "Customer Name",
+    "Application ID",
+    "Unit/Floor",
+  ];
+  if (includeRegular) cHeaders.push("Regular");
+  if (includeProrate) cHeaders.push("Prorate");
+  if (includeInstallation) cHeaders.push("Installation");
+  cHeaders.push("Total Paid", "Status");
+  const customerHeaderIndex = data.length;
+  data.push(cHeaders);
+
+  let totalOverallCustomerPaid = 0;
+
+  s.months.forEach((m) => {
+    s.rawGroups.forEach((g) => {
+      const custPayments = g.payments.filter((p) => {
+        if (getBillingMonthKey(p) !== m.monthKey) return false;
+        const type = resolvePaymentType(p);
+        const isReg = type === "subscription" && includeRegular;
+        const isPro = type === "pro_rated" && includeProrate;
+        const isInst = type === "installation" && includeInstallation;
+        return isReg || isPro || isInst;
+      });
+
+      if (custPayments.length === 0) return;
+      const paidPayments = custPayments.filter(
+        (p) => getPaymentStatus(p) === "paid",
+      );
+      if (paidPayments.length === 0) return;
+
+      let regAmt = 0,
+        proAmt = 0,
+        instAmt = 0,
+        totalAmt = 0;
+      paidPayments.forEach((p) => {
+        const type = resolvePaymentType(p);
+        const amt = p.amount || 0;
+        if (type === "subscription") regAmt += amt;
+        else if (type === "pro_rated") proAmt += amt;
+        else if (type === "installation") instAmt += amt;
+        totalAmt += amt;
+      });
+
+      totalOverallCustomerPaid += totalAmt;
+
+      const unitNo = getUnitNumber(g, "—");
+      const row: any[] = [
+        m.monthLabel,
+        g.customerInfo.name,
+        g.customerInfo.applicationId,
+        unitNo,
+      ];
+      if (includeRegular)
+        row.push(regAmt > 0 ? formatCurrencyExcel(regAmt) : "-");
+      if (includeProrate)
+        row.push(proAmt > 0 ? formatCurrencyExcel(proAmt) : "-");
+      if (includeInstallation)
+        row.push(instAmt > 0 ? formatCurrencyExcel(instAmt) : "-");
+      row.push(formatCurrencyExcel(totalAmt), "Paid");
+      data.push(row);
+    });
+  });
+
+  const cTotalRow = ["GRAND TOTAL", "", "", ""];
+  if (includeRegular) cTotalRow.push("");
+  if (includeProrate) cTotalRow.push("");
+  if (includeInstallation) cTotalRow.push("");
+  cTotalRow.push(formatCurrencyExcel(totalOverallCustomerPaid), "");
+  const customerGrandRowIndex = data.length;
+  data.push(cTotalRow);
+
+  const ws = XLSX.utils.aoa_to_sheet(data);
+  ws["!cols"] = cHeaders.map((_, i) => ({
+    wch: i === 1 ? 25 : i === 2 ? 18 : 15,
+  }));
+
+  const range = XLSX.utils.decode_range(ws["!ref"] || "A1");
+
+  for (let R = range.s.r; R <= range.e.r; ++R) {
+    for (let C = range.s.c; C <= range.e.c; ++C) {
+      const cell = XLSX.utils.encode_cell({ r: R, c: C });
+      if (!ws[cell]) continue;
+
+      ws[cell].s = {
+        font: { name: "Calibri", sz: 11 },
+        alignment: { vertical: "center" },
+      };
+
+      if (R === 0) {
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 14,
+            bold: true,
+            color: { rgb: "FFFFFF" },
+          },
+          fill: { fgColor: { rgb: "1F3864" } },
+          alignment: { horizontal: "center" },
+        };
+      } else if (R === monthlyHeaderIndex) {
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 11,
+            bold: true,
+            color: { rgb: "FFFFFF" },
+          },
+          fill: { fgColor: { rgb: "2563EB" } },
+          alignment: { horizontal: "center" },
+        };
+      } else if (R === monthlyGrandRowIndex) {
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 11,
+            bold: true,
+            color: { rgb: "166534" },
+          },
+          fill: { fgColor: { rgb: "DCFCE7" } },
+          border: {
+            top: { style: "thin", color: { rgb: "16A34A" } },
+            bottom: { style: "double", color: { rgb: "16A34A" } },
+          },
+        };
+      } else if (R === customerSectionTitleRow) {
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 14,
+            bold: true,
+            color: { rgb: "FFFFFF" },
+          },
+          fill: { fgColor: { rgb: "1F3864" } },
+          alignment: { horizontal: "center" },
+        };
+      } else if (R === customerHeaderIndex) {
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 11,
+            bold: true,
+            color: { rgb: "FFFFFF" },
+          },
+          fill: { fgColor: { rgb: "2563EB" } },
+          alignment: { horizontal: "center" },
+        };
+      } else if (R === customerGrandRowIndex) {
+        ws[cell].s = {
+          font: {
+            name: "Calibri",
+            sz: 11,
+            bold: true,
+            color: { rgb: "166534" },
+          },
+          fill: { fgColor: { rgb: "DCFCE7" } },
+          border: {
+            top: { style: "thin", color: { rgb: "16A34A" } },
+            bottom: { style: "double", color: { rgb: "16A34A" } },
+          },
+        };
+      } else if (
+        (R > monthlyHeaderIndex && R < monthlyGrandRowIndex) ||
+        (R > customerHeaderIndex && R < customerGrandRowIndex)
+      ) {
+        const isCur =
+          typeof ws[cell].v === "string" && ws[cell].v.includes("₱");
+        ws[cell].s = {
+          font: { name: "Calibri", sz: 11 },
+          alignment: {
+            horizontal: isCur ? "right" : C === 0 ? "left" : "center",
+          },
+          border: { bottom: { style: "thin", color: { rgb: "E2E8F0" } } },
+        };
+      }
+    }
+  }
+
+  ws["!merges"] = [
+    { s: { r: 0, c: 0 }, e: { r: 0, c: cHeaders.length - 1 } },
+    {
+      s: { r: customerSectionTitleRow, c: 0 },
+      e: { r: customerSectionTitleRow, c: cHeaders.length - 1 },
+    },
+  ];
+
+  let sheetName = toSheetName(s.buildingName);
+  let counter = 1;
+  while (wb.SheetNames.includes(sheetName)) {
+    sheetName = toSheetName(`${s.buildingName} (${counter++})`);
+  }
+  XLSX.utils.book_append_sheet(wb, ws, sheetName);
+}
+
 export default function PaymentReport({
-  paymentGroups,
+  paymentGroups: initialPaymentGroups,
   buildings,
   buildingFilter,
   dateRangeStart,
@@ -272,6 +1144,17 @@ export default function PaymentReport({
   const [showInstallationFee, setShowInstallationFee] = useState<boolean>(true);
   const [showFilters, setShowFilters] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [showDisconnected, setShowDisconnected] = useState<boolean>(true);
+
+  const [specificDateStart, setSpecificDateStart] = useState<string>("");
+  const [specificDateEnd, setSpecificDateEnd] = useState<string>("");
+
+  const [rawBills, setRawBills] = useState<any[]>([]);
+  const [loadingBills, setLoadingBills] = useState(false);
+
+  const [customerDetails, setCustomerDetails] = useState<Record<string, any>>(
+    {},
+  );
 
   const [showExportModal, setShowExportModal] = useState(false);
   const [exportOptions, setExportOptions] =
@@ -286,6 +1169,70 @@ export default function PaymentReport({
     return () => document.removeEventListener("keydown", handleEscape);
   }, [showExportModal]);
 
+  useEffect(() => {
+    const fetchBills = async () => {
+      try {
+        setLoadingBills(true);
+        const data = await getUnpaidBillsReport({ includePaid: true });
+        let allBills: any[] = [];
+        if (Array.isArray(data?.bills)) allBills = data.bills;
+        else if (Array.isArray(data?.data?.bills)) allBills = data.data.bills;
+        else if (Array.isArray(data?.data)) allBills = data.data;
+        setRawBills(allBills);
+      } catch (err) {
+        console.error("Error fetching bills:", err);
+      } finally {
+        setLoadingBills(false);
+      }
+    };
+    fetchBills();
+  }, []);
+
+  useEffect(() => {
+    const fetchMissingDetails = async () => {
+      const detailsMap: Record<string, any> = {};
+      const appsToFetch = new Set<string>();
+
+      initialPaymentGroups.forEach((group) => {
+        const appId = group.customerInfo?.applicationId;
+        if (appId && appId !== "—") {
+          appsToFetch.add(appId);
+        }
+      });
+
+      if (appsToFetch.size === 0) return;
+
+      try {
+        const response = await getAllApplications({
+          limit: 1000,
+          forceRefresh: true,
+        });
+        const allApps = response.data || [];
+
+        allApps.forEach((app: any) => {
+          const id = app.applicationId || app._id;
+          if (id && appsToFetch.has(id)) {
+            detailsMap[id] = app;
+          }
+        });
+
+        setCustomerDetails(detailsMap);
+      } catch (err) {
+        console.error("Error fetching application details batch:", err);
+      }
+    };
+
+    fetchMissingDetails();
+  }, [initialPaymentGroups]);
+
+  const activePaymentTypes = useMemo(() => {
+    const types: string[] = [];
+    if (showRegularFee) types.push("subscription");
+    if (showProrateFee) types.push("pro_rated");
+    if (showInstallationFee) types.push("installation");
+    return types;
+  }, [showRegularFee, showProrateFee, showInstallationFee]);
+
   const selectedBuilding = useMemo(() => {
     if (!buildingFilter) return null;
     return buildings.find((b) => b._id === buildingFilter) || null;
@@ -295,6 +1242,66 @@ export default function PaymentReport({
     if (!selectedBuilding) return "";
     return selectedBuilding.name || selectedBuilding.buildingName || "";
   }, [selectedBuilding]);
+
+  // ✅ FULL payment groups (paid only — no pending bills)
+  const paymentGroups = useMemo(() => {
+    return initialPaymentGroups
+      .map((group) => {
+        const appId = group.customerInfo.applicationId;
+        const disconnected = isGroupDisconnected(group);
+        const fetchedApp = customerDetails[appId];
+
+        const allPayments = [...group.payments];
+        if (allPayments.length === 0) return null;
+
+        const buildingName = getBuildingName(group);
+        if (!buildingName) return null;
+
+        const totalAmount = allPayments.reduce(
+          (sum, p) => sum + (p.amount || 0),
+          0,
+        );
+        const totalPaidAmount = allPayments
+          .filter((p) => getPaymentStatus(p) === "paid")
+          .reduce((sum, p) => sum + (p.amount || 0), 0);
+        const sortedByDate = [...allPayments].sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+        );
+
+        return {
+          ...group,
+          _fetchedApplication: fetchedApp,
+          payments: allPayments,
+          totalAmount,
+          totalPaidAmount,
+          totalPendingAmount: 0,
+          paymentCount: allPayments.length,
+          lastPaymentDate: sortedByDate[0]?.createdAt || group.lastPaymentDate,
+          firstPaymentDate:
+            sortedByDate[sortedByDate.length - 1]?.createdAt ||
+            group.firstPaymentDate,
+          hasPendingPayments: false,
+          isDisconnected: disconnected,
+        } as PaymentGroup;
+      })
+      .filter((g): g is PaymentGroup => g !== null)
+      .filter((group) =>
+        buildingFilter
+          ? groupMatchesBuilding(group, buildingFilter, selectedBuildingName)
+          : true,
+      )
+      .filter((group) => {
+        if (!showDisconnected && group.isDisconnected) return false;
+        return true;
+      });
+  }, [
+    initialPaymentGroups,
+    buildingFilter,
+    selectedBuildingName,
+    showDisconnected,
+    customerDetails,
+  ]);
 
   const availableMonths = useMemo(() => {
     const monthsSet = new Set<string>();
@@ -307,37 +1314,43 @@ export default function PaymentReport({
     return Array.from(monthsSet).sort((a, b) => b.localeCompare(a));
   }, [paymentGroups]);
 
-  const activePaymentTypes = useMemo(() => {
-    const types: string[] = [];
-    if (showRegularFee) types.push("subscription");
-    if (showProrateFee) types.push("pro_rated");
-    if (showInstallationFee) types.push("installation");
-    return types;
-  }, [showRegularFee, showProrateFee, showInstallationFee]);
-
+  // ✅ PAID-ONLY groups for main reports (collection)
   const filteredPaymentGroups = useMemo(() => {
     return paymentGroups
       .map((group) => {
         const filteredPayments = group.payments.filter((payment) => {
+          if (getPaymentStatus(payment) !== "paid") return false;
           if (statusFilter && statusFilter !== "all") {
-            if (payment.status !== statusFilter) return false;
+            const s = (payment.status || "").toLowerCase();
+            if (
+              statusFilter === "completed" &&
+              s !== "completed" &&
+              s !== "paid"
+            )
+              return false;
+            if (statusFilter === "pending") return false;
           }
-
           const resolvedType = resolvePaymentType(payment);
-
           if (paymentTypeFilter && paymentTypeFilter !== "all") {
             if (resolvedType !== paymentTypeFilter) return false;
           }
-
           if (activePaymentTypes.length === 0) return false;
           if (!activePaymentTypes.includes(resolvedType)) return false;
-
           if (monthFilter) {
             const paymentMonthKey = getBillingMonthKey(payment);
             if (paymentMonthKey !== monthFilter) return false;
           }
-
           const paymentDate = getBillingDate(payment);
+          if (specificDateStart) {
+            const start = new Date(specificDateStart);
+            start.setHours(0, 0, 0, 0);
+            if (paymentDate < start) return false;
+          }
+          if (specificDateEnd) {
+            const end = new Date(specificDateEnd);
+            end.setHours(23, 59, 59, 999);
+            if (paymentDate > end) return false;
+          }
           if (dateRangeStart) {
             const start = new Date(dateRangeStart);
             start.setHours(0, 0, 0, 0);
@@ -348,140 +1361,156 @@ export default function PaymentReport({
             end.setHours(23, 59, 59, 999);
             if (paymentDate > end) return false;
           }
-
           return true;
         });
 
         if (filteredPayments.length === 0) return null;
-
         const totalAmount = filteredPayments.reduce(
           (sum, p) => sum + (p.amount || 0),
           0,
         );
-        const totalPaidAmount = filteredPayments
-          .filter((p) => p.status === "completed")
-          .reduce((sum, p) => sum + (p.amount || 0), 0);
-        const totalPendingAmount = filteredPayments
-          .filter((p) => p.status === "pending")
-          .reduce((sum, p) => sum + (p.amount || 0), 0);
-
-        const sortedByDate = [...filteredPayments].sort(
-          (a, b) =>
-            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-        );
-
         return {
           ...group,
           payments: filteredPayments,
           totalAmount,
-          totalPaidAmount,
-          totalPendingAmount,
+          totalPaidAmount: totalAmount,
+          totalPendingAmount: 0,
           paymentCount: filteredPayments.length,
-          lastPaymentDate: sortedByDate[0]?.createdAt || group.lastPaymentDate,
-          firstPaymentDate:
-            sortedByDate[sortedByDate.length - 1]?.createdAt ||
-            group.firstPaymentDate,
-          hasPendingPayments: filteredPayments.some(
-            (p) => p.status === "pending",
-          ),
-        } as PaymentGroup;
+        };
       })
-      .filter((group): group is PaymentGroup => group !== null)
-      .filter((group) =>
-        buildingFilter
-          ? groupMatchesBuilding(group, buildingFilter, selectedBuildingName)
-          : true,
-      );
+      .filter((g): g is PaymentGroup => g !== null);
   }, [
     paymentGroups,
-    buildingFilter,
-    selectedBuildingName,
-    dateRangeStart,
-    dateRangeEnd,
     statusFilter,
     paymentTypeFilter,
     monthFilter,
     activePaymentTypes,
+    dateRangeStart,
+    dateRangeEnd,
+    specificDateStart,
+    specificDateEnd,
+  ]);
+
+  const finalExportGroups = useMemo(() => {
+    if (!exportOptions.exportStartDate && !exportOptions.exportEndDate) {
+      return filteredPaymentGroups;
+    }
+
+    return filteredPaymentGroups
+      .map((group) => {
+        const filteredPayments = group.payments.filter((payment) => {
+          const pDate = getBillingDate(payment);
+          if (exportOptions.exportStartDate) {
+            const start = new Date(exportOptions.exportStartDate);
+            start.setHours(0, 0, 0, 0);
+            if (pDate < start) return false;
+          }
+          if (exportOptions.exportEndDate) {
+            const end = new Date(exportOptions.exportEndDate);
+            end.setHours(23, 59, 59, 999);
+            if (pDate > end) return false;
+          }
+          return true;
+        });
+
+        if (filteredPayments.length === 0) return null;
+        const totalAmt = filteredPayments.reduce(
+          (sum, p) => sum + (p.amount || 0),
+          0,
+        );
+        return {
+          ...group,
+          payments: filteredPayments,
+          totalAmount: totalAmt,
+          totalPaidAmount: totalAmt,
+          paymentCount: filteredPayments.length,
+        };
+      })
+      .filter((g): g is PaymentGroup => g !== null);
+  }, [
+    filteredPaymentGroups,
+    exportOptions.exportStartDate,
+    exportOptions.exportEndDate,
   ]);
 
   const reportStats = useMemo(() => {
-    let totalPaid = 0;
-    let totalPending = 0;
-    let totalOverall = 0;
-    let totalTransactions = 0;
-    let totalCustomers = filteredPaymentGroups.length;
-
-    const monthlyBreakdown: Record<
-      string,
-      { paid: number; pending: number; count: number }
-    > = {};
+    let totalPaid = 0,
+      totalOverall = 0,
+      totalTransactions = 0,
+      totalCustomers = filteredPaymentGroups.length;
+    let disconnectedCount = 0;
+    const monthlyBreakdown: Record<string, { paid: number; count: number }> =
+      {};
     const buildingBreakdown: Record<
       string,
-      { paid: number; pending: number; count: number; customers: number }
+      { paid: number; count: number; customers: number }
     > = {};
     const paymentTypeBreakdown: Record<
       string,
-      { amount: number; count: number; paid: number; pending: number }
+      { amount: number; count: number; paid: number }
+    > = {};
+    const monthlyBuildingBreakdown: Record<
+      string,
+      Record<string, { paid: number; count: number }>
     > = {};
 
     filteredPaymentGroups.forEach((group) => {
+      const disconnected = group.isDisconnected === true;
+      if (disconnected) disconnectedCount++;
       totalPaid += group.totalPaidAmount;
-      totalPending += group.totalPendingAmount;
       totalOverall += group.totalAmount;
       totalTransactions += group.paymentCount;
+      const buildingName = getBuildingName(group);
 
-      const buildingName =
-        group.customerInfo.buildingName || "Unknown Building";
-      if (!buildingBreakdown[buildingName]) {
+      if (!buildingBreakdown[buildingName])
         buildingBreakdown[buildingName] = {
           paid: 0,
-          pending: 0,
           count: 0,
           customers: 0,
         };
-      }
       buildingBreakdown[buildingName].paid += group.totalPaidAmount;
-      buildingBreakdown[buildingName].pending += group.totalPendingAmount;
       buildingBreakdown[buildingName].count += group.paymentCount;
       buildingBreakdown[buildingName].customers += 1;
 
       group.payments.forEach((payment) => {
         const type = resolvePaymentType(payment);
-        if (!paymentTypeBreakdown[type]) {
+        const status = getPaymentStatus(payment);
+
+        if (!paymentTypeBreakdown[type])
           paymentTypeBreakdown[type] = {
             amount: 0,
             count: 0,
             paid: 0,
-            pending: 0,
           };
-        }
         paymentTypeBreakdown[type].amount += payment.amount || 0;
         paymentTypeBreakdown[type].count += 1;
-
-        if (payment.status === "completed") {
+        if (status === "paid")
           paymentTypeBreakdown[type].paid += payment.amount || 0;
-        } else if (payment.status === "pending") {
-          paymentTypeBreakdown[type].pending += payment.amount || 0;
-        }
 
         const billingPeriod = (payment.billingId as any)?.billingPeriod;
         let monthKey = "Unknown";
-
-        if (billingPeriod?.start) {
+        if (billingPeriod?.start)
           monthKey = formatMonthYear(new Date(billingPeriod.start));
-        } else if (payment.createdAt) {
+        else if (payment.createdAt)
           monthKey = formatMonthYear(new Date(payment.createdAt));
-        }
 
-        if (!monthlyBreakdown[monthKey]) {
-          monthlyBreakdown[monthKey] = { paid: 0, pending: 0, count: 0 };
-        }
+        if (!monthlyBreakdown[monthKey])
+          monthlyBreakdown[monthKey] = { paid: 0, count: 0 };
         monthlyBreakdown[monthKey].count += 1;
-        if (payment.status === "completed") {
+        if (status === "paid")
           monthlyBreakdown[monthKey].paid += payment.amount || 0;
-        } else if (payment.status === "pending") {
-          monthlyBreakdown[monthKey].pending += payment.amount || 0;
-        }
+
+        if (!monthlyBuildingBreakdown[buildingName])
+          monthlyBuildingBreakdown[buildingName] = {};
+        if (!monthlyBuildingBreakdown[buildingName][monthKey])
+          monthlyBuildingBreakdown[buildingName][monthKey] = {
+            paid: 0,
+            count: 0,
+          };
+        monthlyBuildingBreakdown[buildingName][monthKey].count += 1;
+        if (status === "paid")
+          monthlyBuildingBreakdown[buildingName][monthKey].paid +=
+            payment.amount || 0;
       });
     });
 
@@ -489,47 +1518,47 @@ export default function PaymentReport({
       totalCustomers,
       totalTransactions,
       totalPaid,
-      totalPending,
+      totalPending: 0,
       totalOverall,
       monthlyBreakdown,
       buildingBreakdown,
       paymentTypeBreakdown,
+      monthlyBuildingBreakdown,
+      disconnectedCount,
+      disconnectedPendingExcluded: 0,
     };
   }, [filteredPaymentGroups]);
 
-  const regularFeeBreakdown = useMemo(() => {
-    return (
+  const regularFeeBreakdown = useMemo(
+    () =>
       reportStats.paymentTypeBreakdown["subscription"] || {
         amount: 0,
         count: 0,
         paid: 0,
         pending: 0,
-      }
-    );
-  }, [reportStats.paymentTypeBreakdown]);
-
-  const installationFeeBreakdown = useMemo(() => {
-    return (
+      },
+    [reportStats.paymentTypeBreakdown],
+  );
+  const installationFeeBreakdown = useMemo(
+    () =>
       reportStats.paymentTypeBreakdown["installation"] || {
         amount: 0,
         count: 0,
         paid: 0,
         pending: 0,
-      }
-    );
-  }, [reportStats.paymentTypeBreakdown]);
-
-  const proRatedFeeBreakdown = useMemo(() => {
-    return (
+      },
+    [reportStats.paymentTypeBreakdown],
+  );
+  const proRatedFeeBreakdown = useMemo(
+    () =>
       reportStats.paymentTypeBreakdown["pro_rated"] || {
         amount: 0,
         count: 0,
         paid: 0,
         pending: 0,
-      }
-    );
-  }, [reportStats.paymentTypeBreakdown]);
-
+      },
+    [reportStats.paymentTypeBreakdown],
+  );
   const otherFeeBreakdown = useMemo(() => {
     const knownTypes = ["subscription", "installation", "pro_rated"];
     const otherData = { amount: 0, count: 0, paid: 0, pending: 0 };
@@ -538,56 +1567,89 @@ export default function PaymentReport({
         otherData.amount += data.amount;
         otherData.count += data.count;
         otherData.paid += data.paid;
-        otherData.pending += data.pending;
       }
     });
     return otherData;
   }, [reportStats.paymentTypeBreakdown]);
 
-  const sortedMonthlyBreakdown = useMemo(() => {
-    return Object.entries(reportStats.monthlyBreakdown).sort((a, b) => {
-      if (a[0] === "Unknown") return 1;
-      if (b[0] === "Unknown") return -1;
-      return new Date(b[0]).getTime() - new Date(a[0]).getTime();
+  const sortedMonthlyBreakdown = useMemo(
+    () =>
+      Object.entries(reportStats.monthlyBreakdown).sort((a, b) =>
+        a[0] === "Unknown"
+          ? 1
+          : b[0] === "Unknown"
+            ? -1
+            : new Date(b[0]).getTime() - new Date(a[0]).getTime(),
+      ),
+    [reportStats.monthlyBreakdown],
+  );
+  const sortedBuildingBreakdown = useMemo(
+    () =>
+      Object.entries(reportStats.buildingBreakdown).sort(
+        (a, b) => b[1].paid - a[1].paid,
+      ),
+    [reportStats.buildingBreakdown],
+  );
+  const sortedPaymentTypeBreakdown = useMemo(
+    () =>
+      Object.entries(reportStats.paymentTypeBreakdown).sort(
+        (a, b) => b[1].amount - a[1].amount,
+      ),
+    [reportStats.paymentTypeBreakdown],
+  );
+
+  const monthlyBuildingSummary = useMemo(() => {
+    const result: {
+      building: string;
+      months: Record<string, { paid: number; count: number }>;
+    }[] = [];
+    Object.entries(reportStats.monthlyBuildingBreakdown).forEach(
+      ([building, months]) => result.push({ building, months }),
+    );
+    return result.sort((a, b) => a.building.localeCompare(b.building));
+  }, [reportStats.monthlyBuildingBreakdown]);
+
+  const allSummaryMonths = useMemo(() => {
+    const months = new Set<string>();
+    monthlyBuildingSummary.forEach(({ months: m }) =>
+      Object.keys(m).forEach((k) => months.add(k)),
+    );
+    return Array.from(months).sort(
+      (a, b) => new Date(b).getTime() - new Date(a).getTime(),
+    );
+  }, [monthlyBuildingSummary]);
+
+  // ✅ FIXED: use month KEYS from summaries, not display labels
+  const perBuildingMonthKeys = useMemo(() => {
+    const keys = new Set<string>();
+    filteredPaymentGroups.forEach((g) => {
+      if (
+        exportOptions.perBuildingExportIds.length === 0 ||
+        exportOptions.perBuildingExportIds.includes(getBuildingName(g))
+      ) {
+        g.payments.forEach((p) => {
+          const key = getBillingMonthKey(p);
+          if (key) keys.add(key);
+        });
+      }
     });
-  }, [reportStats.monthlyBreakdown]);
+    return Array.from(keys).sort((a, b) => a.localeCompare(b));
+  }, [filteredPaymentGroups, exportOptions.perBuildingExportIds]);
 
-  const sortedBuildingBreakdown = useMemo(() => {
-    return Object.entries(reportStats.buildingBreakdown).sort(
-      (a, b) => b[1].paid - a[1].paid,
-    );
-  }, [reportStats.buildingBreakdown]);
-
-  const sortedPaymentTypeBreakdown = useMemo(() => {
-    return Object.entries(reportStats.paymentTypeBreakdown).sort(
-      (a, b) => b[1].amount - a[1].amount,
-    );
-  }, [reportStats.paymentTypeBreakdown]);
-
-  const paymentsByMonth = useMemo(() => {
-    const byMonth = new Map<
-      string,
-      Array<{
-        group: PaymentGroup;
-        payment: Payment;
-        billingPeriod?: { start: string; end: string };
-      }>
-    >();
-
-    filteredPaymentGroups.forEach((group) => {
-      group.payments.forEach((payment) => {
-        const monthKey = getBillingMonthKey(payment);
-        const billingPeriod = (payment.billingId as any)?.billingPeriod;
-
-        if (!byMonth.has(monthKey)) byMonth.set(monthKey, []);
-        byMonth.get(monthKey)!.push({ group, payment, billingPeriod });
-      });
-    });
-
-    return Array.from(byMonth.entries()).sort((a, b) =>
-      b[0].localeCompare(a[0]),
-    );
-  }, [filteredPaymentGroups]);
+  // ✅ FIXED: pass `paymentGroups` to per-building summary
+  const perBuildingSummaries = useMemo(
+    () =>
+      buildPerBuildingSummary(
+        paymentGroups,
+        exportOptions.perBuildingFeeTypes,
+        exportOptions.perBuildingMonths,
+      ),
+    [
+      paymentGroups,
+      exportOptions.perBuildingFeeTypes,
+      exportOptions.perBuildingMonths,
+    ],
+  );
 
   const handleExport = (format: "pdf" | "excel") => {
     if (filteredPaymentGroups.length === 0) {
@@ -604,15 +1666,18 @@ export default function PaymentReport({
       hour: "2-digit",
       minute: "2-digit",
     });
-
     const buildingName = buildingFilter
       ? buildings.find((b) => b._id === buildingFilter)?.name || buildingFilter
       : "All Buildings";
 
     const dateRangeStr =
-      dateRangeStart && dateRangeEnd
-        ? `${formatShortDate(dateRangeStart)} to ${formatShortDate(dateRangeEnd)}`
-        : "All Dates";
+      exportOptions.exportStartDate && exportOptions.exportEndDate
+        ? `${formatShortDate(exportOptions.exportStartDate)} to ${formatShortDate(exportOptions.exportEndDate)}`
+        : specificDateStart && specificDateEnd
+          ? `${formatShortDate(specificDateStart)} to ${formatShortDate(specificDateEnd)}`
+          : dateRangeStart && dateRangeEnd
+            ? `${formatShortDate(dateRangeStart)} to ${formatShortDate(dateRangeEnd)}`
+            : "All Dates";
 
     const statusStr = statusFilter || "All";
     const typeStr = paymentTypeFilter || "All";
@@ -621,57 +1686,42 @@ export default function PaymentReport({
     if (format === "pdf") {
       let summaryRows = "";
       if (exportOptions.showCustomerSummary) {
-        filteredPaymentGroups.forEach((group, index) => {
+        finalExportGroups.forEach((group, index) => {
           const hasFree = group.payments.some(
             (p) => p.paymentDetails?.isFree === true,
           );
-          summaryRows += `
-            <tr>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${index + 1}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; font-size: 11px;">${group.customerInfo.name}${hasFree ? " 🆓" : ""}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; font-family: monospace; font-size: 10px;">${group.customerInfo.applicationId}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; font-size: 11px;">${group.customerInfo.email}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; font-size: 11px;">${group.customerInfo.buildingName || "—"}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${group.paymentCount}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; font-weight: bold; color: #16a34a; font-size: 11px;">${formatCurrency(group.totalPaidAmount)}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; color: #ca8a04; font-size: 11px;">${group.totalPendingAmount > 0 ? formatCurrency(group.totalPendingAmount) : "—"}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; font-weight: bold; font-size: 11px;">${formatCurrency(group.totalAmount)}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${formatShortDate(group.lastPaymentDate)}</td>
-            </tr>
-          `;
+          const buildingNameToDisplay = getBuildingName(group, "—");
+          const unitNo = getUnitNumber(group, "—");
+          const disconnectedBadge = group.isDisconnected
+            ? `<span style="display:inline-block;background:#fee2e2;color:#b91c1c;border:1px solid #fca5a5;padding:1px 6px;border-radius:6px;font-size:9px;font-weight:700;margin-left:6px;">DISCONNECTED</span>`
+            : "";
+
+          summaryRows += `<tr>
+            <td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${index + 1}</td>
+            <td style="padding: 8px; border: 1px solid #dbeafe; font-size: 11px;">${group.customerInfo.name}${hasFree ? " (FREE)" : ""}${disconnectedBadge}</td>
+            <td style="padding: 8px; border: 1px solid #dbeafe; font-family: monospace; font-size: 10px;">${group.customerInfo.applicationId}</td>
+            ${exportOptions.showUnitNumber ? `<td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${unitNo}</td>` : ""}
+            <td style="padding: 8px; border: 1px solid #dbeafe; font-size: 11px;">${group.customerInfo.email}</td>
+            <td style="padding: 8px; border: 1px solid #dbeafe; font-size: 11px;">${buildingNameToDisplay}</td>
+            <td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${group.paymentCount}</td>
+            <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; font-weight: bold; color: #16a34a; font-size: 11px;">${formatCurrency(group.totalPaidAmount)}</td>
+            <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; font-weight: bold; font-size: 11px;">${formatCurrency(group.totalAmount)}</td>
+            <td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${formatShortDate(group.lastPaymentDate)}</td>
+          </tr>`;
         });
       }
 
       let billingRows = "";
       if (exportOptions.showBillingPeriodBreakdown) {
         sortedMonthlyBreakdown.forEach(([month, data], index) => {
-          billingRows += `
-            <tr>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${index + 1}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; font-weight: bold; font-size: 11px;">${month}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${data.count}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; color: #16a34a; font-weight: bold; font-size: 11px;">${formatCurrency(data.paid)}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; color: #ca8a04; font-size: 11px;">${data.pending > 0 ? formatCurrency(data.pending) : "—"}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; font-weight: bold; font-size: 11px;">${formatCurrency(data.paid + data.pending)}</td>
-            </tr>
-          `;
+          billingRows += `<tr><td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${index + 1}</td><td style="padding: 8px; border: 1px solid #dbeafe; font-weight: bold; font-size: 11px;">${month}</td><td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${data.count}</td><td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; color: #16a34a; font-weight: bold; font-size: 11px;">${formatCurrency(data.paid)}</td><td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; font-weight: bold; font-size: 11px;">${formatCurrency(data.paid)}</td></tr>`;
         });
       }
 
       let buildingRows = "";
       if (exportOptions.showBuildingBreakdown) {
         sortedBuildingBreakdown.forEach(([building, data], index) => {
-          buildingRows += `
-            <tr>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${index + 1}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; font-weight: bold; font-size: 11px;">${building}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${data.customers}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${data.count}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; color: #16a34a; font-weight: bold; font-size: 11px;">${formatCurrency(data.paid)}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; color: #ca8a04; font-size: 11px;">${data.pending > 0 ? formatCurrency(data.pending) : "—"}</td>
-              <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; font-weight: bold; font-size: 11px;">${formatCurrency(data.paid + data.pending)}</td>
-            </tr>
-          `;
+          buildingRows += `<tr><td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${index + 1}</td><td style="padding: 8px; border: 1px solid #dbeafe; font-weight: bold; font-size: 11px;">${building}</td><td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${data.customers}</td><td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${data.count}</td><td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; color: #16a34a; font-weight: bold; font-size: 11px;">${formatCurrency(data.paid)}</td><td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; font-weight: bold; font-size: 11px;">${formatCurrency(data.paid)}</td></tr>`;
         });
       }
 
@@ -684,21 +1734,12 @@ export default function PaymentReport({
           (data.amount / (reportStats.totalOverall || 1)) *
           100
         ).toFixed(1);
-        return `
-          <tr>
-            <td style="padding: 8px; border: 1px solid #dbeafe; font-weight: bold; font-size: 11px;">${label}</td>
-            <td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${data.count}</td>
-            <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; color: #16a34a; font-size: 11px;">${formatCurrency(data.paid)}</td>
-            <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; color: #ca8a04; font-size: 11px;">${data.pending > 0 ? formatCurrency(data.pending) : "—"}</td>
-            <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; font-weight: bold; font-size: 11px;">${formatCurrency(data.amount)}</td>
-            <td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; color: ${color}; font-size: 11px;">${percentage}%</td>
-          </tr>
-        `;
+        return `<tr><td style="padding: 8px; border: 1px solid #dbeafe; font-weight: bold; font-size: 11px;">${label}</td><td style="padding: 8px; border: 1px solid #dbeafe; text-align: center; font-size: 11px;">${data.count}</td><td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; color: #16a34a; font-size: 11px;">${formatCurrency(data.paid)}</td><td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; font-weight: bold; font-size: 11px;">${formatCurrency(data.amount)}</td><td style="padding: 8px; border: 1px solid #dbeafe; text-align: right; color: ${color}; font-size: 11px;">${percentage}%</td></tr>`;
       };
 
       const typeRows: string[] = [];
       if (exportOptions.showPaymentTypeBreakdown) {
-        if (exportOptions.showRegularFeeSection && showRegularFee) {
+        if (exportOptions.showRegularFeeSection && showRegularFee)
           typeRows.push(
             buildTypeRow(
               "Regular Fee (Subscription)",
@@ -706,8 +1747,7 @@ export default function PaymentReport({
               "#7c3aed",
             ),
           );
-        }
-        if (exportOptions.showInstallationFeeSection && showInstallationFee) {
+        if (exportOptions.showInstallationFeeSection && showInstallationFee)
           typeRows.push(
             buildTypeRow(
               "Installation Fee",
@@ -715,297 +1755,286 @@ export default function PaymentReport({
               "#ea580c",
             ),
           );
-        }
-        if (exportOptions.showProRatedFeeSection && showProrateFee) {
+        if (exportOptions.showProRatedFeeSection && showProrateFee)
           typeRows.push(
             buildTypeRow("Pro-rated Fee", proRatedFeeBreakdown, "#2563eb"),
           );
-        }
-        if (exportOptions.showOtherFeesSection && otherFeeBreakdown.count > 0) {
+        if (exportOptions.showOtherFeesSection && otherFeeBreakdown.count > 0)
           typeRows.push(
             buildTypeRow("Other Fees", otherFeeBreakdown, "#6b7280"),
           );
-        }
       }
 
-      const htmlContent = `
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <meta charset="UTF-8">
-          <title>${exportOptions.title} - ${exportOptions.companyName}</title>
-          <style>
-            * { margin: 0; padding: 0; box-sizing: border-box; }
-            body { font-family: 'Segoe UI', 'Helvetica Neue', Arial, sans-serif; padding: 0; color: #1e293b; line-height: 1.5; background: #ffffff; }
-            .header-wrap { background: linear-gradient(135deg, #1e3a8a 0%, #2563eb 50%, #3b82f6 100%); color: white; padding: 40px 40px 30px 40px; text-align: center; position: relative; }
-            .header-wrap::after { content: ''; position: absolute; bottom: 0; left: 0; right: 0; height: 6px; background: linear-gradient(90deg, #60a5fa, #93c5fd, #bfdbfe); }
-            .header h1 { color: #ffffff; margin: 0; font-size: 34px; font-weight: 700; letter-spacing: -0.5px; text-shadow: 0 2px 4px rgba(0,0,0,0.15); }
-            .header .company { color: #dbeafe; font-size: 17px; font-weight: 500; margin-top: 8px; }
-            .header .generated { color: #bfdbfe; font-size: 13px; margin-top: 6px; }
-            .filters { background: rgba(255,255,255,0.15); padding: 14px 20px; border-radius: 10px; margin-top: 20px; font-size: 12px; display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; border: 1px solid rgba(255,255,255,0.25); }
-            .filters span { background: rgba(255,255,255,0.95); padding: 6px 14px; border-radius: 20px; border: 1px solid #bfdbfe; display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: #1e40af; }
-            .content { padding: 30px 40px; }
-            .summary-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 30px; }
-            .summary-card { background: white; border: 1px solid #dbeafe; border-radius: 12px; padding: 20px; text-align: center; box-shadow: 0 1px 3px rgba(37,99,235,0.08); border-top: 4px solid #3b82f6; }
-            .summary-card .label { font-size: 11px; color: #475569; text-transform: uppercase; letter-spacing: 0.5px; font-weight: 700; }
-            .summary-card .value { font-size: 24px; font-weight: 700; margin-top: 8px; color: #0f172a; }
-            .summary-card .value.green { color: #16a34a; }
-            .summary-card .value.yellow { color: #ca8a04; }
-            .summary-card .value.blue { color: #1e40af; }
-            .summary-card .value.purple { color: #7c3aed; }
-            .section-title { font-size: 16px; font-weight: 700; color: #1e3a8a; margin: 32px 0 16px 0; padding: 12px 16px; background: linear-gradient(90deg, #eff6ff 0%, #f8fafc 100%); border-left: 5px solid #2563eb; border-radius: 6px; }
-            table { width: 100%; border-collapse: collapse; font-size: 11px; margin-bottom: 24px; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 3px rgba(37,99,235,0.08); }
-            th { background: linear-gradient(135deg, #1e40af 0%, #2563eb 100%); padding: 12px 10px; border: 1px solid #1e40af; text-align: left; font-weight: 700; color: #ffffff; font-size: 10px; text-transform: uppercase; }
-            td { padding: 10px 10px; border: 1px solid #dbeafe; color: #1e293b; }
-            tr:nth-child(even) td { background: #f8fafc; }
-            .grand-total-row { background: linear-gradient(135deg, #f0fdf4 0%, #dcfce7 100%); font-weight: 700; }
-            .grand-total-row td { border-top: 2px solid #16a34a; font-size: 12px; color: #166534; background: transparent !important; }
-            .footer { text-align: center; margin-top: 40px; font-size: 11px; color: #94a3b8; border-top: 2px solid #dbeafe; padding-top: 20px; }
-            .page-break { page-break-before: always; }
-            @media print { .no-print { display: none; } .content { padding: 20px; } .header-wrap { padding: 25px 20px; } table { box-shadow: none; } }
-          </style>
-        </head>
-        <body>
-          <div class="header-wrap">
-            <div class="header">
-              <h1>📊 ${exportOptions.title}</h1>
-              <p class="company">${exportOptions.companyName}</p>
-              ${exportOptions.showGeneratedDate ? `<p class="generated">Generated on: ${dateStr}</p>` : ""}
-              ${exportOptions.showFilters ? `<div class="filters"><span>🏢 ${buildingName}</span><span>📅 ${dateRangeStr}</span><span>🗓️ ${monthStr}</span><span>📌 ${statusStr}</span><span>📋 ${typeStr}</span></div>` : ""}
-            </div>
-          </div>
-          <div class="content">
-            ${
-              exportOptions.showSummaryCards
-                ? `<div class="summary-cards">
-              ${exportOptions.showTotalCustomers ? `<div class="summary-card"><div class="label">Total Customers</div><div class="value blue">${reportStats.totalCustomers}</div></div>` : ""}
-              ${exportOptions.showTotalTransactions ? `<div class="summary-card"><div class="label">Total Transactions</div><div class="value purple">${reportStats.totalTransactions}</div></div>` : ""}
-              ${exportOptions.showTotalPaid ? `<div class="summary-card"><div class="label">Total Paid</div><div class="value green">${formatCurrency(reportStats.totalPaid)}</div></div>` : ""}
-              ${exportOptions.showTotalPending ? `<div class="summary-card"><div class="label">Total Pending</div><div class="value yellow">${formatCurrency(reportStats.totalPending)}</div></div>` : ""}
-              ${exportOptions.showTotalOverall ? `<div class="summary-card" style="grid-column: span 4; border-top-color: #1e40af;"><div class="label">🎯 Grand Total</div><div class="value blue" style="font-size: 28px;">${formatCurrency(reportStats.totalOverall)}</div></div>` : ""}
-            </div>`
-                : ""
-            }
-            ${exportOptions.showBillingPeriodBreakdown ? `<div class="section-title">📈 Billing Period Breakdown</div><table><thead><tr><th style="text-align: center; width: 40px;">#</th><th>Billing Period (Month)</th><th style="text-align: center;">Transactions</th><th style="text-align: right;">Paid Amount</th><th style="text-align: right;">Pending Amount</th><th style="text-align: right;">Total Amount</th></tr></thead><tbody>${billingRows || '<tr><td colspan="6" style="text-align: center; padding: 20px; color: #94a3b8;">No billing period data available</td></tr>'}<tr class="grand-total-row"><td colspan="2" style="text-align: right;">GRAND TOTAL</td><td style="text-align: center;">${reportStats.totalTransactions}</td><td style="text-align: right;">${formatCurrency(reportStats.totalPaid)}</td><td style="text-align: right;">${formatCurrency(reportStats.totalPending)}</td><td style="text-align: right;">${formatCurrency(reportStats.totalOverall)}</td></tr></tbody></table>` : ""}
-            ${exportOptions.showBuildingBreakdown ? `<div class="section-title">🏢 Building Breakdown</div><table><thead><tr><th style="text-align: center; width: 40px;">#</th><th>Building Name</th><th style="text-align: center;">Customers</th><th style="text-align: center;">Transactions</th><th style="text-align: right;">Paid Amount</th><th style="text-align: right;">Pending Amount</th><th style="text-align: right;">Total Amount</th></tr></thead><tbody>${buildingRows || '<tr><td colspan="7" style="text-align: center; padding: 20px; color: #94a3b8;">No building data available</td></tr>'}<tr class="grand-total-row"><td colspan="2" style="text-align: right;">GRAND TOTAL</td><td style="text-align: center;">${reportStats.totalCustomers}</td><td style="text-align: center;">${reportStats.totalTransactions}</td><td style="text-align: right;">${formatCurrency(reportStats.totalPaid)}</td><td style="text-align: right;">${formatCurrency(reportStats.totalPending)}</td><td style="text-align: right;">${formatCurrency(reportStats.totalOverall)}</td></tr></tbody></table>` : ""}
-            ${exportOptions.showPaymentTypeBreakdown && typeRows.length > 0 ? `<div class="section-title">💰 Payment Type Breakdown</div><table><thead><tr><th>Payment Type</th><th style="text-align: center;">Count</th><th style="text-align: right;">Paid Amount</th><th style="text-align: right;">Pending Amount</th><th style="text-align: right;">Total Amount</th><th style="text-align: right;">Percentage</th></tr></thead><tbody>${typeRows.join("")}<tr class="grand-total-row"><td style="text-align: right; font-weight: 700;">GRAND TOTAL</td><td style="text-align: center;">${reportStats.totalTransactions}</td><td style="text-align: right;">${formatCurrency(reportStats.totalPaid)}</td><td style="text-align: right;">${formatCurrency(reportStats.totalPending)}</td><td style="text-align: right;">${formatCurrency(reportStats.totalOverall)}</td><td style="text-align: right;">100%</td></tr></tbody></table>` : ""}
-            ${exportOptions.showCustomerSummary ? `<div class="page-break"></div><div class="section-title">👥 Customer Summary</div><table><thead><tr><th style="text-align: center; width: 40px;">#</th><th>Customer Name</th><th>Application ID</th><th>Email</th><th>Building</th><th style="text-align: center;">Payments</th><th style="text-align: right;">Total Paid</th><th style="text-align: right;">Pending</th><th style="text-align: right;">Total Amount</th><th style="text-align: center;">Last Payment</th></tr></thead><tbody>${summaryRows}<tr class="grand-total-row"><td colspan="5" style="text-align: right;">GRAND TOTAL</td><td style="text-align: center;">${reportStats.totalTransactions}</td><td style="text-align: right;">${formatCurrency(reportStats.totalPaid)}</td><td style="text-align: right;">${formatCurrency(reportStats.totalPending)}</td><td style="text-align: right;">${formatCurrency(reportStats.totalOverall)}</td><td style="text-align: center;">—</td></tr></tbody></table>` : ""}
-            ${exportOptions.showFooter ? `<div class="footer"><p>${exportOptions.footerText}</p><p style="margin-top: 8px;">All amounts are in Philippine Pesos (₱).</p><p style="margin-top: 4px;">© ${now.getFullYear()} ${exportOptions.companyName}. All rights reserved.</p></div>` : ""}
-          </div>
-          <div class="no-print" style="text-align: center; margin-top: 30px; padding: 20px;">
-            <button onclick="window.print()" style="padding: 14px 48px; background: #1e3a8a; color: white; border: none; border-radius: 10px; font-size: 16px; cursor: pointer; font-weight: 700; letter-spacing: 0.5px; box-shadow: 0 4px 6px rgba(30,58,138,0.3);">🖨️ Print / Save as PDF</button>
-          </div>
-          <script>setTimeout(() => { window.print(); }, 800);</script>
-        </body>
-        </html>
-      `;
+      const disconnectedNoticeHtml =
+        reportStats.disconnectedCount > 0
+          ? `<div style="background:#fef2f2;border:1px solid #fecaca;border-left:5px solid #dc2626;border-radius:6px;padding:12px 16px;margin:20px 0;"><p style="font-size:12px;color:#991b1b;font-weight:700;margin:0;">⚠ ${reportStats.disconnectedCount} disconnected customer(s) excluded.</p></div>`
+          : "";
+
+      const unitHeader = exportOptions.showUnitNumber
+        ? `<th>Unit/Floor</th>`
+        : "";
+
+      const htmlContent = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${exportOptions.title} - ${exportOptions.companyName}</title><style>* { margin: 0; padding: 0; box-sizing: border-box; } body { font-family: 'Segoe UI', 'Helvetica Neue', Arial, sans-serif; padding: 0; color: #1e293b; line-height: 1.5; background: #ffffff; } .header-wrap { background: linear-gradient(135deg, #1e3a8a 0%, #2563eb 50%, #3b82f6 100%); color: white; padding: 40px 40px 30px 40px; text-align: center; position: relative; } .header-wrap::after { content: ''; position: absolute; bottom: 0; left: 0; right: 0; height: 6px; background: linear-gradient(90deg, #60a5fa, #93c5fd, #bfdbfe); } .header h1 { color: #ffffff; margin: 0; font-size: 34px; font-weight: 700; letter-spacing: -0.5px; text-shadow: 0 2px 4px rgba(0,0,0,0.15); } .header .company { color: #dbeafe; font-size: 17px; font-weight: 500; margin-top: 8px; } .header .generated { color: #bfdbfe; font-size: 13px; margin-top: 6px; } .filters { background: rgba(255,255,255,0.15); padding: 14px 20px; border-radius: 10px; margin-top: 20px; font-size: 12px; display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; border: 1px solid rgba(255,255,255,0.25); } .filters span { background: rgba(255,255,255,0.95); padding: 6px 14px; border-radius: 20px; border: 1px solid #bfdbfe; display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: #1e40af; } .content { padding: 30px 40px; } .summary-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 30px; } .summary-card { background: white; border: 1px solid #dbeafe; border-radius: 12px; padding: 20px; text-align: center; box-shadow: 0 1px 3px rgba(37,99,235,0.08); border-top: 4px solid #3b82f6; } .summary-card .label { font-size: 11px; color: #475569; text-transform: uppercase; letter-spacing: 0.5px; font-weight: 700; } .summary-card .value { font-size: 24px; font-weight: 700; margin-top: 8px; color: #0f172a; } .summary-card .value.green { color: #16a34a; } .summary-card .value.yellow { color: #ca8a04; } .summary-card .value.blue { color: #1e40af; } .summary-card .value.purple { color: #7c3aed; } .section-title { font-size: 16px; font-weight: 700; color: #1e3a8a; margin: 32px 0 16px 0; padding: 12px 16px; background: linear-gradient(90deg, #eff6ff 0%, #f8fafc 100%); border-left: 5px solid #2563eb; border-radius: 6px; } table { width: 100%; border-collapse: collapse; font-size: 11px; margin-bottom: 24px; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 3px rgba(37,99,235,0.08); } th { background: linear-gradient(135deg, #1e40af 0%, #2563eb 100%); padding: 12px 10px; border: 1px solid #1e40af; text-align: left; font-weight: 700; color: #ffffff; font-size: 10px; text-transform: uppercase; } td { padding: 10px 10px; border: 1px solid #dbeafe; color: #1e293b; } tr:nth-child(even) td { background: #f8fafc; } .grand-total-row { background: linear-gradient(135deg, #f0fdf4 0%, #dcfce7 100%); font-weight: 700; } .grand-total-row td { border-top: 2px solid #16a34a; font-size: 12px; color: #166534; background: transparent !important; } .footer { text-align: center; margin-top: 40px; font-size: 11px; color: #94a3b8; border-top: 2px solid #dbeafe; padding-top: 20px; } .page-break { page-break-before: always; } @media print { .no-print { display: none; } .content { padding: 20px; } .header-wrap { padding: 25px 20px; } table { box-shadow: none; } }</style></head><body><div class="header-wrap"><div class="header"><h1>${exportOptions.title}</h1><p class="company">${exportOptions.companyName}</p>${exportOptions.showGeneratedDate ? `<p class="generated">Generated on: ${dateStr}</p>` : ""}${exportOptions.showFilters ? `<div class="filters"><span>${buildingName}</span><span>${dateRangeStr}</span><span>${monthStr}</span><span>${statusStr}</span><span>${typeStr}</span></div>` : ""}</div></div><div class="content">${exportOptions.showSummaryCards ? `<div class="summary-cards">${exportOptions.showTotalCustomers ? `<div class="summary-card"><div class="label">Total Customers</div><div class="value blue">${reportStats.totalCustomers}</div></div>` : ""}${exportOptions.showTotalTransactions ? `<div class="summary-card"><div class="label">Total Transactions</div><div class="value purple">${reportStats.totalTransactions}</div></div>` : ""}${exportOptions.showTotalPaid ? `<div class="summary-card"><div class="label">Total Paid</div><div class="value green">${formatCurrency(reportStats.totalPaid)}</div></div>` : ""}${exportOptions.showTotalOverall ? `<div class="summary-card" style="grid-column: span 4; border-top-color: #1e40af;"><div class="label">Grand Total</div><div class="value blue" style="font-size: 28px;">${formatCurrency(reportStats.totalOverall)}</div></div>` : ""}</div>` : ""}${disconnectedNoticeHtml}${exportOptions.showBillingPeriodBreakdown ? `<div class="section-title">Billing Period Breakdown</div><table><thead><tr><th style="text-align: center; width: 40px;">#</th><th>Billing Period (Month)</th><th style="text-align: center;">Transactions</th><th style="text-align: right;">Paid Amount</th><th style="text-align: right;">Total Amount</th></tr></thead><tbody>${billingRows || '<tr><td colspan="5" style="text-align: center; padding: 20px; color: #94a3b8;">No billing period data available</td></tr>'}<tr class="grand-total-row"><td colspan="2" style="text-align: right;">GRAND TOTAL</td><td style="text-align: center;">${reportStats.totalTransactions}</td><td style="text-align: right;">${formatCurrency(reportStats.totalPaid)}</td><td style="text-align: right;">${formatCurrency(reportStats.totalOverall)}</td></tr></tbody></table>` : ""}${exportOptions.showBuildingBreakdown ? `<div class="section-title">Building Breakdown</div><table><thead><tr><th style="text-align: center; width: 40px;">#</th><th>Building Name</th><th style="text-align: center;">Customers</th><th style="text-align: center;">Transactions</th><th style="text-align: right;">Paid Amount</th><th style="text-align: right;">Total Amount</th></tr></thead><tbody>${buildingRows || '<tr><td colspan="6" style="text-align: center; padding: 20px; color: #94a3b8;">No building data available</td></tr>'}<tr class="grand-total-row"><td colspan="2" style="text-align: right;">GRAND TOTAL</td><td style="text-align: center;">${reportStats.totalCustomers}</td><td style="text-align: center;">${reportStats.totalTransactions}</td><td style="text-align: right;">${formatCurrency(reportStats.totalPaid)}</td><td style="text-align: right;">${formatCurrency(reportStats.totalOverall)}</td></tr></tbody></table>` : ""}${exportOptions.showPaymentTypeBreakdown && typeRows.length > 0 ? `<div class="section-title">Payment Type Breakdown</div><table><thead><tr><th>Payment Type</th><th style="text-align: center;">Count</th><th style="text-align: right;">Paid Amount</th><th style="text-align: right;">Total Amount</th><th style="text-align: right;">Percentage</th></tr></thead><tbody>${typeRows.join("")}<tr class="grand-total-row"><td style="text-align: right; font-weight: 700;">GRAND TOTAL</td><td style="text-align: center;">${reportStats.totalTransactions}</td><td style="text-align: right;">${formatCurrency(reportStats.totalPaid)}</td><td style="text-align: right;">${formatCurrency(reportStats.totalOverall)}</td><td style="text-align: right;">100%</td></tr></tbody></table>` : ""}${exportOptions.showCustomerSummary ? `<div class="page-break"></div><div class="section-title">Customer Summary</div><table><thead><tr><th style="text-align: center; width: 40px;">#</th><th>Customer Name</th><th>Application ID</th>${unitHeader}<th>Email</th><th>Building</th><th style="text-align: center;">Payments</th><th style="text-align: right;">Total Paid</th><th style="text-align: right;">Total Amount</th><th style="text-align: center;">Last Payment</th></tr></thead><tbody>${summaryRows}<tr class="grand-total-row"><td colspan="5" style="text-align: right;">GRAND TOTAL</td><td style="text-align: center;">${reportStats.totalTransactions}</td><td style="text-align: right;">${formatCurrency(reportStats.totalPaid)}</td><td style="text-align: right;">${formatCurrency(reportStats.totalOverall)}</td><td style="text-align: center;">—</td></tr></tbody></table>` : ""}${exportOptions.showFooter ? `<div class="footer"><p>${exportOptions.footerText}</p><p style="margin-top: 8px;">All amounts are in Philippine Pesos (₱).</p><p style="margin-top: 4px;">© ${now.getFullYear()} ${exportOptions.companyName}. All rights reserved.</p></div>` : ""}</div><div class="no-print" style="text-align: center; margin-top: 30px; padding: 20px;"><button onclick="window.print()" style="padding: 14px 48px; background: #1e3a8a; color: white; border: none; border-radius: 10px; font-size: 16px; cursor: pointer; font-weight: 700; letter-spacing: 0.5px; box-shadow: 0 4px 6px rgba(30,58,138,0.3);">Print / Save as PDF</button></div><script>setTimeout(() => { window.print(); }, 800);</script></body></html>`;
 
       const printWindow = window.open("", "_blank", "width=1200,height=800");
       if (printWindow) {
         printWindow.document.write(htmlContent);
         printWindow.document.close();
         printWindow.focus();
-      } else {
-        alert("Please allow popups to generate PDF report.");
-      }
+      } else alert("Please allow popups to generate PDF report.");
     } else {
       const wb = XLSX.utils.book_new();
+      const ids = exportOptions.perBuildingExportIds || [];
 
-      const summaryData: any[][] = [];
-      summaryData.push([exportOptions.title.toUpperCase()]);
-      summaryData.push([exportOptions.companyName]);
-      if (exportOptions.showGeneratedDate) {
-        summaryData.push([`Generated on: ${dateStr}`]);
-      }
-      summaryData.push([]);
+      const isSinglePerBuildingExport =
+        exportOptions.showPerBuildingSummary && ids.length > 0;
 
-      if (exportOptions.showFilters) {
-        summaryData.push([
-          `Building: ${buildingName}  |  Date Range: ${dateRangeStr}  |  Month: ${monthStr}  |  Status: ${statusStr}  |  Payment Type: ${typeStr}`,
-        ]);
+      if (!isSinglePerBuildingExport) {
+        const summaryData: any[][] = [];
+        summaryData.push(["MISTERFYBER NETWORK CORPORATION"]);
+        summaryData.push([exportOptions.title.toUpperCase()]);
         summaryData.push([]);
-      }
-
-      if (exportOptions.showSummaryCards) {
-        summaryData.push(["SUMMARY"]);
-        if (exportOptions.showTotalCustomers)
-          summaryData.push(["Total Customers", reportStats.totalCustomers]);
-        if (exportOptions.showTotalTransactions)
-          summaryData.push([
-            "Total Transactions",
-            reportStats.totalTransactions,
-          ]);
-        if (exportOptions.showTotalPaid)
-          summaryData.push([
-            "Total Paid",
-            formatCurrencyExcel(reportStats.totalPaid),
-          ]);
-        if (exportOptions.showTotalPending)
-          summaryData.push([
-            "Total Pending",
-            formatCurrencyExcel(reportStats.totalPending),
-          ]);
-        if (exportOptions.showTotalOverall)
-          summaryData.push([
-            "Grand Total",
-            formatCurrencyExcel(reportStats.totalOverall),
-          ]);
+        if (exportOptions.showGeneratedDate)
+          summaryData.push([`Generated on: ${dateStr}`]);
         summaryData.push([]);
-      }
 
-      if (exportOptions.showBuildingBreakdown) {
-        summaryData.push(["BUILDING BREAKDOWN"]);
-        summaryData.push([
-          "#",
-          "Building Name",
-          "Customers",
-          "Transactions",
-          "Paid Amount",
-          "Pending Amount",
-          "Total Amount",
-        ]);
-        sortedBuildingBreakdown.forEach(([building, data], i) => {
+        if (reportStats.disconnectedCount > 0) {
           summaryData.push([
-            i + 1,
-            building,
-            data.customers,
-            data.count,
-            formatCurrencyExcel(data.paid),
-            formatCurrencyExcel(data.pending),
-            formatCurrencyExcel(data.paid + data.pending),
+            `⚠ ${reportStats.disconnectedCount} disconnected customer(s) excluded.`,
           ]);
-        });
-        summaryData.push([
-          "GRAND TOTAL",
-          "",
-          reportStats.totalCustomers,
-          reportStats.totalTransactions,
-          formatCurrencyExcel(reportStats.totalPaid),
-          formatCurrencyExcel(reportStats.totalPending),
-          formatCurrencyExcel(reportStats.totalOverall),
-        ]);
-      }
+          summaryData.push([]);
+        }
 
-      const summaryWS = XLSX.utils.aoa_to_sheet(summaryData);
-      summaryWS["!cols"] = [
-        { wch: 30 },
-        { wch: 20 },
-        { wch: 20 },
-        { wch: 20 },
-        { wch: 15 },
-        { wch: 15 },
-        { wch: 15 },
-      ];
-      XLSX.utils.book_append_sheet(wb, summaryWS, "Summary");
+        if (exportOptions.showSummaryCards) {
+          summaryData.push(["SUMMARY OVERVIEW", ""]);
+          summaryData.push(["Metric", "Value"]);
+          if (exportOptions.showTotalCustomers)
+            summaryData.push(["Total Customers", reportStats.totalCustomers]);
+          if (exportOptions.showTotalTransactions)
+            summaryData.push([
+              "Total Transactions",
+              reportStats.totalTransactions,
+            ]);
+          if (exportOptions.showTotalPaid)
+            summaryData.push([
+              "Total Paid",
+              formatCurrencyExcel(reportStats.totalPaid),
+            ]);
+          if (exportOptions.showTotalOverall)
+            summaryData.push([
+              "Grand Total",
+              formatCurrencyExcel(reportStats.totalOverall),
+            ]);
+          summaryData.push([]);
+        }
 
-      paymentsByMonth.forEach(([monthKey, entries]) => {
-        const monthLabel = formatMonthLabel(monthKey);
+        if (exportOptions.showBuildingBreakdown) {
+          summaryData.push(["BUILDING MONTHLY COLLECTION", "", "", ""]);
+          const headerRow = ["Building Name"];
+          allSummaryMonths.forEach((m) => headerRow.push(`${m}`));
+          headerRow.push("Total Paid", "Grand Total");
+          summaryData.push(headerRow);
 
-        let monthTotalPaid = 0;
-        let monthTotalPending = 0;
-        let monthTotal = 0;
+          monthlyBuildingSummary.forEach(({ building, months }) => {
+            const row: any[] = [building];
+            let rowTotalPaid = 0;
+            allSummaryMonths.forEach((m) => {
+              const data = months[m] || { paid: 0, count: 0 };
+              row.push(formatCurrencyExcel(data.paid));
+              rowTotalPaid += data.paid;
+            });
+            row.push(formatCurrencyExcel(rowTotalPaid));
+            row.push(formatCurrencyExcel(rowTotalPaid));
+            summaryData.push(row);
+          });
 
-        entries.forEach(({ payment }) => {
-          const amt = payment.amount || 0;
-          monthTotal += amt;
-          if (payment.status === "completed") monthTotalPaid += amt;
-          if (payment.status === "pending") monthTotalPending += amt;
-        });
+          const grandTotalRow: any[] = ["GRAND TOTAL"];
+          allSummaryMonths.forEach(() => grandTotalRow.push(""));
+          grandTotalRow.push(formatCurrencyExcel(reportStats.totalPaid));
+          grandTotalRow.push(formatCurrencyExcel(reportStats.totalOverall));
+          summaryData.push(grandTotalRow);
+          summaryData.push([]);
+        }
 
-        const monthData: any[][] = [];
-        monthData.push([monthLabel]);
-        monthData.push([
-          `${exportOptions.companyName} — ${exportOptions.title}`,
-        ]);
-        monthData.push([]);
-        monthData.push([
-          "Month Total Paid",
-          formatCurrencyExcel(monthTotalPaid),
-        ]);
-        monthData.push([
-          "Month Total Pending",
-          formatCurrencyExcel(monthTotalPending),
-        ]);
-        monthData.push(["Transactions", entries.length]);
-        monthData.push(["Month Grand Total", formatCurrencyExcel(monthTotal)]);
-        monthData.push([]);
-        monthData.push([
-          "#",
-          "Customer Name",
-          "Application ID",
-          "Email",
-          "Building",
-          "Amount",
-          "Status",
-          "Payment Type",
-          "Billing Period",
-          "Reference #",
-          "Payment Date",
-        ]);
-
-        entries.forEach(({ group, payment, billingPeriod }, i) => {
-          const hasFree = payment.paymentDetails?.isFree === true;
-          const resolvedType = resolvePaymentType(payment);
-          const isInstallation = resolvedType === "installation";
-          monthData.push([
-            i + 1,
-            `${group.customerInfo.name}${hasFree ? " (FREE)" : ""}`,
-            group.customerInfo.applicationId,
-            group.customerInfo.email,
-            group.customerInfo.buildingName || "—",
-            formatCurrencyExcel(payment.amount),
-            payment.status === "completed" ? "Paid" : payment.status,
-            getPaymentTypeLabel(resolvedType),
-            isInstallation
-              ? "—"
-              : billingPeriod
-                ? `${formatShortDate(billingPeriod.start)} - ${formatShortDate(billingPeriod.end)}`
-                : "—",
-            payment.referenceNumber || "—",
-            formatShortDate(payment.createdAt),
+        if (exportOptions.showFooter) {
+          summaryData.push([]);
+          summaryData.push([exportOptions.footerText, "", "", "", "", "", ""]);
+          summaryData.push([
+            `© ${now.getFullYear()} ${exportOptions.companyName}. All rights reserved.`,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
           ]);
-        });
+        }
 
-        monthData.push([]);
-        monthData.push([
-          `MONTH TOTAL (${monthLabel})`,
-          "",
-          "",
-          "",
-          "",
-          formatCurrencyExcel(monthTotal),
-          "",
-          "",
-          "",
-          "",
-          "",
-        ]);
-
-        const monthWS = XLSX.utils.aoa_to_sheet(monthData);
-        monthWS["!cols"] = [
-          { wch: 5 },
-          { wch: 25 },
-          { wch: 18 },
+        const summaryWS = XLSX.utils.aoa_to_sheet(summaryData);
+        summaryWS["!cols"] = [
           { wch: 30 },
-          { wch: 25 },
-          { wch: 15 },
-          { wch: 12 },
-          { wch: 18 },
-          { wch: 25 },
           { wch: 20 },
-          { wch: 15 },
+          { wch: 20 },
+          { wch: 20 },
+          { wch: 20 },
+        ];
+        summaryWS["!merges"] = [
+          { s: { r: 0, c: 0 }, e: { r: 0, c: 6 } },
+          { s: { r: 1, c: 0 }, e: { r: 1, c: 6 } },
         ];
 
-        let sheetName = toSheetName(monthLabel);
-        let counter = 1;
-        while (wb.SheetNames.includes(sheetName)) {
-          sheetName = toSheetName(`${monthLabel} (${counter++})`).substring(
-            0,
-            31,
-          );
+        const range = XLSX.utils.decode_range(summaryWS["!ref"] || "A1:G1");
+        for (let R = range.s.r; R <= range.e.r; ++R) {
+          for (let C = range.s.c; C <= range.e.c; ++C) {
+            const cellAddress = { c: C, r: R };
+            const cellRef = XLSX.utils.encode_cell(cellAddress);
+            if (!summaryWS[cellRef]) continue;
+            summaryWS[cellRef].s = {
+              font: { name: "Calibri", sz: 11 },
+              alignment: { vertical: "center" },
+            };
+            if (R === 0)
+              summaryWS[cellRef].s = {
+                font: {
+                  name: "Calibri",
+                  sz: 16,
+                  bold: true,
+                  color: { rgb: "FFFFFF" },
+                },
+                fill: { fgColor: { rgb: "1E3A8A" } },
+                alignment: { horizontal: "center", vertical: "center" },
+              };
+            else if (R === 1)
+              summaryWS[cellRef].s = {
+                font: {
+                  name: "Calibri",
+                  sz: 14,
+                  bold: true,
+                  color: { rgb: "FFFFFF" },
+                },
+                fill: { fgColor: { rgb: "2563EB" } },
+                alignment: { horizontal: "center", vertical: "center" },
+              };
+            else if (
+              summaryWS[cellRef].v &&
+              typeof summaryWS[cellRef].v === "string" &&
+              (summaryWS[cellRef].v.includes("SUMMARY OVERVIEW") ||
+                summaryWS[cellRef].v.includes("BUILDING MONTHLY"))
+            )
+              summaryWS[cellRef].s = {
+                font: {
+                  name: "Calibri",
+                  sz: 12,
+                  bold: true,
+                  color: { rgb: "1E40AF" },
+                },
+                fill: { fgColor: { rgb: "DBEAFE" } },
+                alignment: { vertical: "center" },
+              };
+            else if (
+              summaryWS[cellRef].v &&
+              typeof summaryWS[cellRef].v === "string" &&
+              (summaryWS[cellRef].v === "Metric" ||
+                summaryWS[cellRef].v === "Value" ||
+                summaryWS[cellRef].v === "Building Name" ||
+                summaryWS[cellRef].v.includes("Paid") ||
+                summaryWS[cellRef].v === "Grand Total")
+            )
+              summaryWS[cellRef].s = {
+                font: {
+                  name: "Calibri",
+                  sz: 11,
+                  bold: true,
+                  color: { rgb: "1E293B" },
+                },
+                fill: { fgColor: { rgb: "F1F5F9" } },
+                border: {
+                  top: { style: "thin", color: { rgb: "CBD5E1" } },
+                  bottom: { style: "thin", color: { rgb: "CBD5E1" } },
+                  left: { style: "thin", color: { rgb: "CBD5E1" } },
+                  right: { style: "thin", color: { rgb: "CBD5E1" } },
+                },
+                alignment: { vertical: "center" },
+              };
+            else if (
+              summaryWS[cellRef].v &&
+              typeof summaryWS[cellRef].v === "string" &&
+              summaryWS[cellRef].v === "GRAND TOTAL"
+            )
+              summaryWS[cellRef].s = {
+                font: {
+                  name: "Calibri",
+                  sz: 11,
+                  bold: true,
+                  color: { rgb: "166534" },
+                },
+                fill: { fgColor: { rgb: "DCFCE7" } },
+                border: {
+                  top: { style: "thin", color: { rgb: "16A34A" } },
+                  bottom: { style: "thin", color: { rgb: "16A34A" } },
+                  left: { style: "thin", color: { rgb: "16A34A" } },
+                  right: { style: "thin", color: { rgb: "16A34A" } },
+                },
+              };
+            else if (R > 2)
+              summaryWS[cellRef].s = {
+                font: { name: "Calibri", sz: 11 },
+                border: {
+                  top: { style: "thin", color: { rgb: "E2E8F0" } },
+                  bottom: { style: "thin", color: { rgb: "E2E8F0" } },
+                  left: { style: "thin", color: { rgb: "E2E8F0" } },
+                  right: { style: "thin", color: { rgb: "E2E8F0" } },
+                },
+                alignment: {
+                  vertical: "center",
+                  horizontal:
+                    typeof summaryWS[cellRef].v === "number" ? "right" : "left",
+                },
+              };
+          }
         }
-        XLSX.utils.book_append_sheet(wb, monthWS, sheetName);
-      });
+        XLSX.utils.book_append_sheet(wb, summaryWS, "Summary");
+      }
+
+      // ✅ BAGONG LOGIC: TAB PER BUILDING (FIXED)
+      if (
+        exportOptions.showPerBuildingSummary &&
+        perBuildingSummaries.length > 0
+      ) {
+        const toExport =
+          ids.length > 0
+            ? perBuildingSummaries.filter((s) => ids.includes(s.buildingName))
+            : perBuildingSummaries;
+
+        // Build month list from the actual summary month keys (fix!)
+        const summaryMonthKeys = new Set<string>();
+        toExport.forEach((s) =>
+          s.months.forEach((m) => summaryMonthKeys.add(m.monthKey)),
+        );
+        const orderedMonths = Array.from(summaryMonthKeys).sort((a, b) =>
+          a.localeCompare(b),
+        );
+
+        buildCombinedSummarySheet(
+          wb,
+          toExport,
+          exportOptions.perBuildingFeeTypes,
+          orderedMonths,
+          dateStr,
+          now.getFullYear(),
+          exportOptions.companyName,
+          exportOptions.title,
+          reportStats,
+        );
+
+        toExport.forEach((s) => {
+          appendIndividualBuildingSheet(
+            wb,
+            s,
+            exportOptions.perBuildingFeeTypes,
+          );
+        });
+      }
 
       const fileName = `${exportOptions.title.replace(/\s+/g, "_")}_${now.toISOString().slice(0, 10)}.xlsx`;
       XLSX.writeFile(wb, fileName);
@@ -1015,9 +2044,17 @@ export default function PaymentReport({
     setShowExportModal(false);
   };
 
+  if (loadingBills) {
+    return (
+      <div className="flex items-center justify-center py-20">
+        <FiLoader className="w-8 h-8 text-purple-600 animate-spin" />
+        <span className="ml-3 text-gray-600">Loading payment data...</span>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
-      {/* Header */}
       <div className="flex items-center justify-between flex-wrap gap-4">
         <div>
           <h2 className="text-xl font-bold text-gray-900 flex items-center gap-2">
@@ -1028,7 +2065,36 @@ export default function PaymentReport({
             Comprehensive payment analytics and breakdown
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <select
+            onChange={(e) => {
+              const selected = e.target.value;
+              if (selected) {
+                setExportFormat("excel");
+                setExportOptions({
+                  ...exportOptions,
+                  showPerBuildingSummary: true,
+                  perBuildingExportIds: [selected],
+                  perBuildingFeeTypes: ["regular", "pro_rated", "installation"],
+                  perBuildingMonths: [],
+                });
+                setShowExportModal(true);
+                e.target.value = "";
+              }
+            }}
+            className="px-3 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition shadow-sm font-medium text-sm outline-none cursor-pointer"
+            defaultValue=""
+          >
+            <option value="" disabled>
+              🏢 Per-Building Report
+            </option>
+            {buildings.map((b) => (
+              <option key={b._id} value={b.name || b.buildingName || ""}>
+                {b.name || b.buildingName}
+              </option>
+            ))}
+          </select>
+
           <button
             onClick={() => {
               setExportFormat("excel");
@@ -1050,7 +2116,22 @@ export default function PaymentReport({
         </div>
       </div>
 
-      {/* Filter Bar */}
+      {reportStats.disconnectedCount > 0 && (
+        <div className="bg-red-50 border border-red-200 rounded-lg p-4 flex items-start gap-3">
+          <FiAlertTriangle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
+          <div className="flex-1">
+            <p className="font-semibold text-red-800">
+              {reportStats.disconnectedCount} disconnected customer
+              {reportStats.disconnectedCount > 1 ? "s" : ""} excluded
+            </p>
+            <p className="text-sm text-red-700 mt-1">
+              Disconnected clients are still shown in the report (paid amounts &
+              history).
+            </p>
+          </div>
+        </div>
+      )}
+
       <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4">
         <div className="flex flex-col md:flex-row gap-3">
           <div className="flex-1 relative">
@@ -1068,14 +2149,9 @@ export default function PaymentReport({
               ))}
             </select>
           </div>
-
           <button
             onClick={() => setShowFilters((v) => !v)}
-            className={`px-4 py-2.5 rounded-lg border transition flex items-center gap-2 text-sm font-medium ${
-              showFilters
-                ? "bg-purple-50 border-purple-300 text-purple-700"
-                : "bg-white border-gray-300 text-gray-700 hover:bg-gray-50"
-            }`}
+            className={`px-4 py-2.5 rounded-lg border transition flex items-center gap-2 text-sm font-medium ${showFilters ? "bg-purple-50 border-purple-300 text-purple-700" : "bg-white border-gray-300 text-gray-700 hover:bg-gray-50"}`}
           >
             <FiFilter className="w-4 h-4" />
             {showFilters ? "Less Filters" : "More Filters"}
@@ -1083,74 +2159,132 @@ export default function PaymentReport({
         </div>
 
         {showFilters && (
-          <div className="mt-4 pt-4 border-t border-gray-200">
-            <label className="block text-sm font-semibold text-gray-700 mb-3">
-              Payment Types (check to include)
-            </label>
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="flex items-center gap-2 px-3 py-2 bg-purple-50 border border-purple-200 rounded-lg cursor-pointer hover:bg-purple-100 transition">
-                <input
-                  type="checkbox"
-                  checked={showRegularFee}
-                  onChange={(e) => setShowRegularFee(e.target.checked)}
-                  className="w-4 h-4 text-purple-600 rounded focus:ring-purple-500"
-                />
-                <FiRepeat className="w-3.5 h-3.5 text-purple-600" />
-                <span className="text-sm font-medium text-purple-800">
-                  Regular Fee
-                </span>
+          <div className="mt-4 pt-4 border-t border-gray-200 space-y-4">
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-2">
+                Specific Date Range
               </label>
-
-              <label className="flex items-center gap-2 px-3 py-2 bg-blue-50 border border-blue-200 rounded-lg cursor-pointer hover:bg-blue-100 transition">
-                <input
-                  type="checkbox"
-                  checked={showProrateFee}
-                  onChange={(e) => setShowProrateFee(e.target.checked)}
-                  className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500"
-                />
-                <FiClock className="w-3.5 h-3.5 text-blue-600" />
-                <span className="text-sm font-medium text-blue-800">
-                  Pro-rated Fee
-                </span>
-              </label>
-
-              <label className="flex items-center gap-2 px-3 py-2 bg-orange-50 border border-orange-200 rounded-lg cursor-pointer hover:bg-orange-100 transition">
-                <input
-                  type="checkbox"
-                  checked={showInstallationFee}
-                  onChange={(e) => setShowInstallationFee(e.target.checked)}
-                  className="w-4 h-4 text-orange-600 rounded focus:ring-orange-500"
-                />
-                <FiTool className="w-3.5 h-3.5 text-orange-600" />
-                <span className="text-sm font-medium text-orange-800">
-                  Installation Fee
-                </span>
-              </label>
-
-              {(monthFilter ||
-                !showRegularFee ||
-                !showProrateFee ||
-                !showInstallationFee) && (
+              <div className="flex flex-col md:flex-row items-center gap-2">
+                <div className="flex-1 w-full">
+                  <label className="block text-xs text-gray-500 mb-1">
+                    Start Date
+                  </label>
+                  <input
+                    type="date"
+                    value={specificDateStart}
+                    onChange={(e) => setSpecificDateStart(e.target.value)}
+                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 text-sm"
+                  />
+                </div>
+                <span className="text-gray-400 font-medium">to</span>
+                <div className="flex-1 w-full">
+                  <label className="block text-xs text-gray-500 mb-1">
+                    End Date
+                  </label>
+                  <input
+                    type="date"
+                    value={specificDateEnd}
+                    onChange={(e) => setSpecificDateEnd(e.target.value)}
+                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 text-sm"
+                  />
+                </div>
+              </div>
+              {(specificDateStart || specificDateEnd) && (
                 <button
                   onClick={() => {
-                    setMonthFilter("");
-                    setShowRegularFee(true);
-                    setShowProrateFee(true);
-                    setShowInstallationFee(true);
+                    setSpecificDateStart("");
+                    setSpecificDateEnd("");
                   }}
-                  className="px-3 py-2 text-sm text-red-600 hover:text-red-800 hover:bg-red-50 rounded-lg transition flex items-center gap-1"
+                  className="mt-2 text-xs text-red-500 hover:text-red-700 flex items-center gap-1"
                 >
-                  <FiX className="w-4 h-4" /> Reset Filters
+                  <FiX className="w-3 h-3" /> Clear specific date range
                 </button>
               )}
             </div>
 
-            {activePaymentTypes.length === 0 && (
-              <p className="text-xs text-red-600 mt-2 flex items-center gap-1">
-                <FiInfo className="w-3 h-3" />
-                Please select at least one payment type to see data.
-              </p>
-            )}
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-3">
+                Payment Types (check to include)
+              </label>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-2 px-3 py-2 bg-purple-50 border border-purple-200 rounded-lg cursor-pointer hover:bg-purple-100 transition">
+                  <input
+                    type="checkbox"
+                    checked={showRegularFee}
+                    onChange={(e) => setShowRegularFee(e.target.checked)}
+                    className="w-4 h-4 text-purple-600 rounded focus:ring-purple-500"
+                  />
+                  <FiRepeat className="w-3.5 h-3.5 text-purple-600" />
+                  <span className="text-sm font-medium text-purple-800">
+                    Regular Fee
+                  </span>
+                </label>
+                <label className="flex items-center gap-2 px-3 py-2 bg-blue-50 border border-blue-200 rounded-lg cursor-pointer hover:bg-blue-100 transition">
+                  <input
+                    type="checkbox"
+                    checked={showProrateFee}
+                    onChange={(e) => setShowProrateFee(e.target.checked)}
+                    className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500"
+                  />
+                  <FiClock className="w-3.5 h-3.5 text-blue-600" />
+                  <span className="text-sm font-medium text-blue-800">
+                    Pro-rated Fee
+                  </span>
+                </label>
+                <label className="flex items-center gap-2 px-3 py-2 bg-orange-50 border border-orange-200 rounded-lg cursor-pointer hover:bg-orange-100 transition">
+                  <input
+                    type="checkbox"
+                    checked={showInstallationFee}
+                    onChange={(e) => setShowInstallationFee(e.target.checked)}
+                    className="w-4 h-4 text-orange-600 rounded focus:ring-orange-500"
+                  />
+                  <FiTool className="w-3.5 h-3.5 text-orange-600" />
+                  <span className="text-sm font-medium text-orange-800">
+                    Installation Fee
+                  </span>
+                </label>
+                <label className="flex items-center gap-2 px-3 py-2 bg-red-50 border border-red-200 rounded-lg cursor-pointer hover:bg-red-100 transition">
+                  <input
+                    type="checkbox"
+                    checked={showDisconnected}
+                    onChange={(e) => setShowDisconnected(e.target.checked)}
+                    className="w-4 h-4 text-red-600 rounded focus:ring-red-500"
+                  />
+                  <FiAlertTriangle className="w-3.5 h-3.5 text-red-600" />
+                  <span className="text-sm font-medium text-red-800">
+                    Show Disconnected
+                  </span>
+                </label>
+                {(monthFilter ||
+                  !showRegularFee ||
+                  !showProrateFee ||
+                  !showInstallationFee ||
+                  !showDisconnected ||
+                  specificDateStart ||
+                  specificDateEnd) && (
+                  <button
+                    onClick={() => {
+                      setMonthFilter("");
+                      setShowRegularFee(true);
+                      setShowProrateFee(true);
+                      setShowInstallationFee(true);
+                      setShowDisconnected(true);
+                      setSpecificDateStart("");
+                      setSpecificDateEnd("");
+                    }}
+                    className="px-3 py-2 text-sm text-red-600 hover:text-red-800 hover:bg-red-50 rounded-lg transition flex items-center gap-1"
+                  >
+                    <FiX className="w-4 h-4" /> Reset Filters
+                  </button>
+                )}
+              </div>
+              {activePaymentTypes.length === 0 && (
+                <p className="text-xs text-red-600 mt-2 flex items-center gap-1">
+                  <FiInfo className="w-3 h-3" /> Please select at least one
+                  payment type to see data.
+                </p>
+              )}
+            </div>
           </div>
         )}
 
@@ -1158,33 +2292,39 @@ export default function PaymentReport({
           <span className="text-gray-500 font-medium">Active filters:</span>
           {buildingFilter && (
             <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded-full">
-              🏢 {selectedBuildingName || buildingFilter}
+              {selectedBuildingName || buildingFilter}
             </span>
           )}
-          {dateRangeStart && dateRangeEnd && (
+          {specificDateStart && specificDateEnd && (
+            <span className="px-2 py-1 bg-emerald-100 text-emerald-700 rounded-full">
+              {formatShortDate(specificDateStart)} -{" "}
+              {formatShortDate(specificDateEnd)}
+            </span>
+          )}
+          {!specificDateStart && dateRangeStart && dateRangeEnd && (
             <span className="px-2 py-1 bg-indigo-100 text-indigo-700 rounded-full">
-              📅 {formatShortDate(dateRangeStart)} -{" "}
+              {formatShortDate(dateRangeStart)} -{" "}
               {formatShortDate(dateRangeEnd)}
             </span>
           )}
           {monthFilter && (
             <span className="px-2 py-1 bg-cyan-100 text-cyan-700 rounded-full">
-              🗓️ {formatMonthLabel(monthFilter)}
+              {formatMonthLabel(monthFilter)}
             </span>
           )}
           {statusFilter && statusFilter !== "all" && (
             <span className="px-2 py-1 bg-yellow-100 text-yellow-700 rounded-full">
-              📌 {statusFilter}
+              {statusFilter}
             </span>
           )}
           {paymentTypeFilter && paymentTypeFilter !== "all" && (
             <span className="px-2 py-1 bg-pink-100 text-pink-700 rounded-full">
-              📋 {paymentTypeFilter}
+              {paymentTypeFilter}
             </span>
           )}
           <span className="text-gray-400">
-            ({filteredPaymentGroups.length} of {paymentGroups.length} customers
-            matched)
+            ({filteredPaymentGroups.length} of {initialPaymentGroups.length}{" "}
+            customers matched)
           </span>
         </div>
       </div>
@@ -1205,8 +2345,7 @@ export default function PaymentReport({
         </div>
       )}
 
-      {/* Summary Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+      <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
         <div className="bg-white rounded-xl p-4 border border-gray-200 shadow-sm">
           <div className="flex items-center gap-2">
             <div className="w-8 h-8 bg-blue-100 rounded-lg flex items-center justify-center">
@@ -1246,27 +2385,13 @@ export default function PaymentReport({
             </div>
           </div>
         </div>
-        <div className="bg-white rounded-xl p-4 border border-gray-200 shadow-sm">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 bg-yellow-100 rounded-lg flex items-center justify-center">
-              <FiTrendingUp className="w-4 h-4 text-yellow-600" />
-            </div>
-            <div>
-              <p className="text-xs text-gray-500">Total Pending</p>
-              <p className="text-lg font-bold text-yellow-600">
-                {formatCurrency(reportStats.totalPending)}
-              </p>
-            </div>
-          </div>
-        </div>
       </div>
 
-      {/* Billing Period Breakdown */}
       <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
         <div className="px-4 py-3 bg-gray-50 border-b border-gray-200">
           <h3 className="font-semibold text-gray-800 flex items-center gap-2">
-            <FiCalendar className="w-4 h-4 text-purple-600" />
-            Billing Period Breakdown
+            <FiCalendar className="w-4 h-4 text-purple-600" /> Billing Period
+            Breakdown
           </h3>
         </div>
         <div className="overflow-x-auto">
@@ -1286,9 +2411,6 @@ export default function PaymentReport({
                   Paid Amount
                 </th>
                 <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">
-                  Pending Amount
-                </th>
-                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">
                   Total Amount
                 </th>
               </tr>
@@ -1297,7 +2419,7 @@ export default function PaymentReport({
               {sortedMonthlyBreakdown.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={6}
+                    colSpan={5}
                     className="px-4 py-8 text-center text-gray-500"
                   >
                     No billing period data available
@@ -1318,11 +2440,8 @@ export default function PaymentReport({
                     <td className="px-4 py-3 text-right font-semibold text-green-600">
                       {formatCurrency(data.paid)}
                     </td>
-                    <td className="px-4 py-3 text-right text-yellow-600">
-                      {data.pending > 0 ? formatCurrency(data.pending) : "—"}
-                    </td>
                     <td className="px-4 py-3 text-right font-bold">
-                      {formatCurrency(data.paid + data.pending)}
+                      {formatCurrency(data.paid)}
                     </td>
                   </tr>
                 ))
@@ -1341,9 +2460,6 @@ export default function PaymentReport({
                   <td className="px-4 py-3 text-right text-green-600">
                     {formatCurrency(reportStats.totalPaid)}
                   </td>
-                  <td className="px-4 py-3 text-right text-yellow-600">
-                    {formatCurrency(reportStats.totalPending)}
-                  </td>
                   <td className="px-4 py-3 text-right text-blue-600">
                     {formatCurrency(reportStats.totalOverall)}
                   </td>
@@ -1354,12 +2470,10 @@ export default function PaymentReport({
         </div>
       </div>
 
-      {/* Building Breakdown */}
       <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
         <div className="px-4 py-3 bg-gray-50 border-b border-gray-200">
           <h3 className="font-semibold text-gray-800 flex items-center gap-2">
-            <FiHome className="w-4 h-4 text-purple-600" />
-            Building Breakdown
+            <FiHome className="w-4 h-4 text-purple-600" /> Building Breakdown
           </h3>
         </div>
         <div className="overflow-x-auto">
@@ -1382,9 +2496,6 @@ export default function PaymentReport({
                   Paid Amount
                 </th>
                 <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">
-                  Pending Amount
-                </th>
-                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">
                   Total Amount
                 </th>
               </tr>
@@ -1393,7 +2504,7 @@ export default function PaymentReport({
               {sortedBuildingBreakdown.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={7}
+                    colSpan={6}
                     className="px-4 py-8 text-center text-gray-500"
                   >
                     No building data available
@@ -1419,11 +2530,8 @@ export default function PaymentReport({
                     <td className="px-4 py-3 text-right font-semibold text-green-600">
                       {formatCurrency(data.paid)}
                     </td>
-                    <td className="px-4 py-3 text-right text-yellow-600">
-                      {data.pending > 0 ? formatCurrency(data.pending) : "—"}
-                    </td>
                     <td className="px-4 py-3 text-right font-bold">
-                      {formatCurrency(data.paid + data.pending)}
+                      {formatCurrency(data.paid)}
                     </td>
                   </tr>
                 ))
@@ -1445,9 +2553,6 @@ export default function PaymentReport({
                   <td className="px-4 py-3 text-right text-green-600">
                     {formatCurrency(reportStats.totalPaid)}
                   </td>
-                  <td className="px-4 py-3 text-right text-yellow-600">
-                    {formatCurrency(reportStats.totalPending)}
-                  </td>
                   <td className="px-4 py-3 text-right text-blue-600">
                     {formatCurrency(reportStats.totalOverall)}
                   </td>
@@ -1458,12 +2563,86 @@ export default function PaymentReport({
         </div>
       </div>
 
-      {/* Payment Type Breakdown */}
       <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
         <div className="px-4 py-3 bg-gray-50 border-b border-gray-200">
           <h3 className="font-semibold text-gray-800 flex items-center gap-2">
-            <FiPieChart className="w-4 h-4 text-purple-600" />
-            Payment Type Breakdown
+            <FiBarChart2 className="w-4 h-4 text-blue-600" /> Monthly Collection
+            by Building
+          </h3>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="min-w-full divide-y divide-gray-200">
+            <thead className="bg-gray-50">
+              <tr>
+                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">
+                  Building Name
+                </th>
+                {allSummaryMonths.map((m) => (
+                  <th
+                    key={m}
+                    className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase"
+                  >
+                    {m}
+                  </th>
+                ))}
+                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">
+                  Total Paid
+                </th>
+                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">
+                  Grand Total
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-200 bg-white">
+              {monthlyBuildingSummary.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={allSummaryMonths.length + 3}
+                    className="px-4 py-8 text-center text-gray-500"
+                  >
+                    No collection data available
+                  </td>
+                </tr>
+              ) : (
+                monthlyBuildingSummary.map(({ building, months }) => {
+                  let rowTotalPaid = 0;
+                  return (
+                    <tr key={building} className="hover:bg-gray-50">
+                      <td className="px-4 py-3 font-medium">{building}</td>
+                      {allSummaryMonths.map((m) => {
+                        const data = months[m] || {
+                          paid: 0,
+                          count: 0,
+                        };
+                        rowTotalPaid += data.paid;
+                        return (
+                          <td key={m} className="px-4 py-3 text-right">
+                            <div className="text-xs text-gray-500">
+                              Paid: {formatCurrency(data.paid)}
+                            </div>
+                          </td>
+                        );
+                      })}
+                      <td className="px-4 py-3 text-right font-semibold text-green-600">
+                        {formatCurrency(rowTotalPaid)}
+                      </td>
+                      <td className="px-4 py-3 text-right font-bold">
+                        {formatCurrency(rowTotalPaid)}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+        <div className="px-4 py-3 bg-gray-50 border-b border-gray-200">
+          <h3 className="font-semibold text-gray-800 flex items-center gap-2">
+            <FiPieChart className="w-4 h-4 text-purple-600" /> Payment Type
+            Breakdown
           </h3>
         </div>
         <div className="overflow-x-auto">
@@ -1483,9 +2662,6 @@ export default function PaymentReport({
                   Paid Amount
                 </th>
                 <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">
-                  Pending Amount
-                </th>
-                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">
                   Total Amount
                 </th>
                 <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">
@@ -1497,7 +2673,7 @@ export default function PaymentReport({
               {sortedPaymentTypeBreakdown.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={7}
+                    colSpan={6}
                     className="px-4 py-8 text-center text-gray-500"
                   >
                     No payment type data available
@@ -1514,15 +2690,7 @@ export default function PaymentReport({
                       </td>
                       <td className="px-4 py-3">
                         <span
-                          className={`px-2 py-1 rounded-full text-sm ${
-                            type === "subscription"
-                              ? "bg-purple-100 text-purple-800"
-                              : type === "installation"
-                                ? "bg-orange-100 text-orange-800"
-                                : type === "pro_rated"
-                                  ? "bg-blue-100 text-blue-800"
-                                  : "bg-gray-100 text-gray-800"
-                          }`}
+                          className={`px-2 py-1 rounded-full text-sm ${type === "subscription" ? "bg-purple-100 text-purple-800" : type === "installation" ? "bg-orange-100 text-orange-800" : type === "pro_rated" ? "bg-blue-100 text-blue-800" : "bg-gray-100 text-gray-800"}`}
                         >
                           {getPaymentTypeLabel(type)}
                         </span>
@@ -1534,9 +2702,6 @@ export default function PaymentReport({
                       </td>
                       <td className="px-4 py-3 text-right font-semibold text-green-600">
                         {formatCurrency(data.paid)}
-                      </td>
-                      <td className="px-4 py-3 text-right text-yellow-600">
-                        {data.pending > 0 ? formatCurrency(data.pending) : "—"}
                       </td>
                       <td className="px-4 py-3 text-right font-bold">
                         {formatCurrency(data.amount)}
@@ -1563,7 +2728,6 @@ export default function PaymentReport({
         </div>
       </div>
 
-      {/* Export Modal */}
       {showExportModal && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4 overflow-y-auto">
           <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto shadow-2xl">
@@ -1589,9 +2753,7 @@ export default function PaymentReport({
                 <FiX className="w-6 h-6" />
               </button>
             </div>
-
             <div className="p-6 space-y-6">
-              {/* Format */}
               <div>
                 <label className="block text-sm font-semibold text-gray-700 mb-3">
                   Export Format
@@ -1599,34 +2761,82 @@ export default function PaymentReport({
                 <div className="flex gap-3">
                   <button
                     onClick={() => setExportFormat("pdf")}
-                    className={`flex-1 px-4 py-3 rounded-lg border-2 transition flex items-center justify-center gap-2 font-medium ${
-                      exportFormat === "pdf"
-                        ? "border-purple-500 bg-purple-50 text-purple-700"
-                        : "border-gray-200 text-gray-600 hover:border-gray-300"
-                    }`}
+                    className={`flex-1 px-4 py-3 rounded-lg border-2 transition flex items-center justify-center gap-2 font-medium ${exportFormat === "pdf" ? "border-purple-500 bg-purple-50 text-purple-700" : "border-gray-200 text-gray-600 hover:border-gray-300"}`}
                   >
-                    <FiFileText className="w-5 h-5" />
-                    PDF Report
+                    <FiFileText className="w-5 h-5" /> PDF Report
                   </button>
                   <button
                     onClick={() => setExportFormat("excel")}
-                    className={`flex-1 px-4 py-3 rounded-lg border-2 transition flex items-center justify-center gap-2 font-medium ${
-                      exportFormat === "excel"
-                        ? "border-green-500 bg-green-50 text-green-700"
-                        : "border-gray-200 text-gray-600 hover:border-gray-300"
-                    }`}
+                    className={`flex-1 px-4 py-3 rounded-lg border-2 transition flex items-center justify-center gap-2 font-medium ${exportFormat === "excel" ? "border-green-500 bg-green-50 text-green-700" : "border-gray-200 text-gray-600 hover:border-gray-300"}`}
                   >
-                    <FiDownload className="w-5 h-5" />
-                    Excel (Multi-Tab)
+                    <FiDownload className="w-5 h-5" /> Excel (Multi-Tab)
                   </button>
                 </div>
               </div>
 
-              {/* Header Info */}
               <div className="border-t border-gray-200 pt-5">
                 <h3 className="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                  <FiFileText className="w-4 h-4 text-purple-600" />
-                  Header Information
+                  <FiCalendar className="w-4 h-4 text-purple-600" /> Specific
+                  Date Range (Optional)
+                </h3>
+                <div className="flex flex-col md:flex-row items-center gap-2">
+                  <div className="flex-1 w-full">
+                    <label className="block text-xs text-gray-500 mb-1">
+                      Start Date
+                    </label>
+                    <input
+                      type="date"
+                      value={exportOptions.exportStartDate || ""}
+                      onChange={(e) =>
+                        setExportOptions({
+                          ...exportOptions,
+                          exportStartDate: e.target.value,
+                        })
+                      }
+                      className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 outline-none"
+                    />
+                  </div>
+                  <span className="text-gray-400 font-medium mt-4 md:mt-0">
+                    to
+                  </span>
+                  <div className="flex-1 w-full">
+                    <label className="block text-xs text-gray-500 mb-1">
+                      End Date
+                    </label>
+                    <input
+                      type="date"
+                      value={exportOptions.exportEndDate || ""}
+                      onChange={(e) =>
+                        setExportOptions({
+                          ...exportOptions,
+                          exportEndDate: e.target.value,
+                        })
+                      }
+                      className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 outline-none"
+                    />
+                  </div>
+                </div>
+                {(exportOptions.exportStartDate ||
+                  exportOptions.exportEndDate) && (
+                  <button
+                    onClick={() =>
+                      setExportOptions({
+                        ...exportOptions,
+                        exportStartDate: "",
+                        exportEndDate: "",
+                      })
+                    }
+                    className="mt-2 text-xs text-red-500 hover:text-red-700 flex items-center gap-1"
+                  >
+                    <FiX className="w-3 h-3" /> Clear export date range
+                  </button>
+                )}
+              </div>
+
+              <div className="border-t border-gray-200 pt-5">
+                <h3 className="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
+                  <FiFileText className="w-4 h-4 text-purple-600" /> Header
+                  Information
                 </h3>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
@@ -1697,12 +2907,10 @@ export default function PaymentReport({
                   </label>
                 </div>
               </div>
-
-              {/* Summary Cards */}
               <div className="border-t border-gray-200 pt-5">
                 <h3 className="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                  <FiBarChart2 className="w-4 h-4 text-purple-600" />
-                  Summary Cards
+                  <FiBarChart2 className="w-4 h-4 text-purple-600" /> Summary
+                  Cards
                 </h3>
                 <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
                   {[
@@ -1713,7 +2921,6 @@ export default function PaymentReport({
                       label: "Total transactions",
                     },
                     { key: "showTotalPaid", label: "Total paid" },
-                    { key: "showTotalPending", label: "Total pending" },
                     { key: "showTotalOverall", label: "Grand total" },
                   ].map(({ key, label }) => (
                     <label
@@ -1740,12 +2947,10 @@ export default function PaymentReport({
                   ))}
                 </div>
               </div>
-
-              {/* Report Sections */}
               <div className="border-t border-gray-200 pt-5">
                 <h3 className="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                  <FiPieChart className="w-4 h-4 text-purple-600" />
-                  Report Sections
+                  <FiPieChart className="w-4 h-4 text-purple-600" /> Report
+                  Sections
                 </h3>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {[
@@ -1765,6 +2970,7 @@ export default function PaymentReport({
                       key: "showCustomerSummary",
                       label: "Customer Summary Table",
                     },
+                    { key: "showUnitNumber", label: "Include Unit Number" },
                   ].map(({ key, label }) => (
                     <label
                       key={key}
@@ -1786,54 +2992,172 @@ export default function PaymentReport({
                   ))}
                 </div>
               </div>
-
-              {/* Payment Type Sections */}
               <div className="border-t border-gray-200 pt-5">
                 <h3 className="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                  <FiDollarSign className="w-4 h-4 text-purple-600" />
-                  Payment Type Sections
+                  <FiGrid className="w-4 h-4 text-purple-600" /> Per-Building
+                  Summary (EL PUEBLO format)
                 </h3>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {[
-                    {
-                      key: "showRegularFeeSection",
-                      label: "Regular Fee (Subscription)",
-                    },
-                    {
-                      key: "showInstallationFeeSection",
-                      label: "Installation Fee",
-                    },
-                    { key: "showProRatedFeeSection", label: "Pro-rated Fee" },
-                    { key: "showOtherFeesSection", label: "Other Fees" },
-                  ].map(({ key, label }) => (
-                    <label
-                      key={key}
-                      className="flex items-center gap-2 cursor-pointer p-2 rounded-lg hover:bg-gray-50"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={(exportOptions as any)[key]}
-                        onChange={(e) =>
-                          setExportOptions({
-                            ...exportOptions,
-                            [key]: e.target.checked,
-                          })
-                        }
-                        className="w-4 h-4 text-purple-600 rounded focus:ring-purple-500"
-                      />
-                      <span className="text-sm text-gray-700">{label}</span>
-                    </label>
-                  ))}
-                </div>
+                <label className="flex items-center gap-2 cursor-pointer p-2 rounded-lg hover:bg-gray-50">
+                  <input
+                    type="checkbox"
+                    checked={exportOptions.showPerBuildingSummary}
+                    onChange={(e) =>
+                      setExportOptions({
+                        ...exportOptions,
+                        showPerBuildingSummary: e.target.checked,
+                      })
+                    }
+                    className="w-4 h-4 text-purple-600 rounded focus:ring-purple-500"
+                  />
+                  <span className="text-sm text-gray-700">
+                    Add per-building summary sheet (Excel only)
+                  </span>
+                </label>
+                {exportOptions.showPerBuildingSummary && (
+                  <>
+                    <div className="mt-3 p-3 bg-amber-50 border border-amber-200 rounded-lg">
+                      <p className="text-xs text-amber-800 mb-2 font-semibold">
+                        Which fee type(s) to include in the summary?
+                      </p>
+                      <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
+                        {(
+                          [
+                            { value: "regular", label: "Regular Only" },
+                            { value: "pro_rated", label: "Pro-rated Only" },
+                            {
+                              value: "installation",
+                              label: "Installation Only",
+                            },
+                          ] as { value: PerBuildingFeeType; label: string }[]
+                        ).map((opt) => (
+                          <label
+                            key={opt.value}
+                            className={`flex items-center gap-2 px-2 py-1.5 rounded-lg border cursor-pointer text-xs ${exportOptions.perBuildingFeeTypes.includes(opt.value) ? "bg-purple-100 border-purple-400 text-purple-800 font-semibold" : "bg-white border-gray-300 text-gray-700 hover:bg-gray-50"}`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={exportOptions.perBuildingFeeTypes.includes(
+                                opt.value,
+                              )}
+                              onChange={(e) => {
+                                const curr = new Set(
+                                  exportOptions.perBuildingFeeTypes,
+                                );
+                                if (e.target.checked) curr.add(opt.value);
+                                else curr.delete(opt.value);
+                                setExportOptions({
+                                  ...exportOptions,
+                                  perBuildingFeeTypes: Array.from(
+                                    curr,
+                                  ) as PerBuildingFeeType[],
+                                });
+                              }}
+                              className="w-3.5 h-3.5 text-purple-600 focus:ring-purple-500 rounded"
+                            />
+                            <span>{opt.label}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="mt-3 p-3 bg-cyan-50 border border-cyan-200 rounded-lg">
+                      <p className="text-xs text-cyan-800 mb-2 font-semibold">
+                        Filter by specific month(s) (Optional)
+                      </p>
+                      <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
+                        {perBuildingMonthKeys.map((mKey) => {
+                          const checked = (
+                            exportOptions.perBuildingMonths || []
+                          ).includes(mKey);
+                          return (
+                            <label
+                              key={mKey}
+                              className="flex items-center gap-2 cursor-pointer p-1.5 rounded hover:bg-cyan-100 transition"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  const curr = new Set(
+                                    exportOptions.perBuildingMonths || [],
+                                  );
+                                  if (e.target.checked) curr.add(mKey);
+                                  else curr.delete(mKey);
+                                  setExportOptions({
+                                    ...exportOptions,
+                                    perBuildingMonths: Array.from(curr),
+                                  });
+                                }}
+                                className="w-4 h-4 text-cyan-600 rounded focus:ring-cyan-500"
+                              />
+                              <span className="text-sm text-gray-800">
+                                {formatMonthLabel(mKey)}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                      {perBuildingMonthKeys.length === 0 && (
+                        <p className="text-xs text-gray-500 italic">
+                          No months available for the selected building(s).
+                        </p>
+                      )}
+                    </div>
+                    <div className="mt-3 p-3 bg-purple-50 border border-purple-200 rounded-lg">
+                      <p className="text-xs text-purple-800 mb-2 font-medium">
+                        Select which building(s) to include — leave all
+                        unchecked to include every building.
+                      </p>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        {perBuildingSummaries.map((s) => {
+                          const checked = (
+                            exportOptions.perBuildingExportIds || []
+                          ).includes(s.buildingName);
+                          return (
+                            <label
+                              key={s.buildingName}
+                              className="flex items-center gap-2 cursor-pointer p-1.5 rounded hover:bg-purple-100 transition"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  const curr = new Set(
+                                    exportOptions.perBuildingExportIds || [],
+                                  );
+                                  if (e.target.checked)
+                                    curr.add(s.buildingName);
+                                  else curr.delete(s.buildingName);
+                                  setExportOptions({
+                                    ...exportOptions,
+                                    perBuildingExportIds: Array.from(curr),
+                                  });
+                                }}
+                                className="w-4 h-4 text-purple-600 rounded focus:ring-purple-500"
+                              />
+                              <span className="text-sm text-gray-800">
+                                {s.buildingName}
+                              </span>
+                              <span className="text-xs text-gray-500">
+                                ({s.totalSubscribers} subs)
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                      {perBuildingSummaries.length === 0 && (
+                        <p className="text-xs text-gray-500 italic">
+                          No buildings available for the current filters.
+                        </p>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
-
-              {/* Footer */}
               <div className="border-t border-gray-200 pt-5">
                 <h3 className="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                  <FiInfo className="w-4 h-4 text-purple-600" />
-                  Footer
+                  <FiInfo className="w-4 h-4 text-purple-600" /> Footer
                 </h3>
-                <label className="flex items-center gap-2 cursor-pointer mb-3">
+                <label className="flex items-center gap-2 cursor-pointer p-2 rounded-lg hover:bg-gray-50">
                   <input
                     type="checkbox"
                     checked={exportOptions.showFooter}
@@ -1845,9 +3169,7 @@ export default function PaymentReport({
                     }
                     className="w-4 h-4 text-purple-600 rounded focus:ring-purple-500"
                   />
-                  <span className="text-sm text-gray-700">
-                    Show footer text
-                  </span>
+                  <span className="text-sm text-gray-700">Show footer</span>
                 </label>
                 {exportOptions.showFooter && (
                   <textarea
@@ -1859,49 +3181,39 @@ export default function PaymentReport({
                       })
                     }
                     rows={2}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 outline-none resize-none"
-                    placeholder="Enter footer text..."
+                    className="w-full mt-2 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 outline-none resize-none"
+                    placeholder="Footer text..."
                   />
                 )}
               </div>
             </div>
-
-            <div className="px-6 py-4 border-t border-gray-200 flex justify-between items-center sticky bottom-0 bg-white rounded-b-2xl">
+            <div className="px-6 py-4 border-t border-gray-200 flex justify-end gap-3 sticky bottom-0 bg-white rounded-b-2xl">
               <button
-                onClick={() => setExportOptions(defaultExportOptions)}
-                className="px-4 py-2 text-sm text-gray-600 hover:text-gray-800 transition flex items-center gap-2"
+                onClick={() => setShowExportModal(false)}
+                className="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 transition font-medium text-sm"
               >
-                <FiRefreshCw className="w-4 h-4" /> Reset to Default
+                Cancel
               </button>
-              <div className="flex gap-3">
-                <button
-                  onClick={() => setShowExportModal(false)}
-                  className="px-4 py-2 bg-gray-200 text-gray-700 rounded-lg hover:bg-gray-300 transition font-medium"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={() => handleExport(exportFormat)}
-                  disabled={loading}
-                  className={`px-6 py-2 rounded-lg transition font-medium flex items-center gap-2 ${
-                    exportFormat === "pdf"
-                      ? "bg-purple-600 text-white hover:bg-purple-700"
-                      : "bg-green-600 text-white hover:bg-green-700"
-                  } disabled:opacity-50`}
-                >
-                  {loading ? (
-                    <>
-                      <FiLoader className="w-4 h-4 animate-spin" />
-                      Exporting...
-                    </>
-                  ) : (
-                    <>
-                      <FiDownload className="w-4 h-4" />
-                      Export {exportFormat === "pdf" ? "PDF" : "Excel"}
-                    </>
-                  )}
-                </button>
-              </div>
+              <button
+                onClick={() => handleExport(exportFormat)}
+                disabled={loading}
+                className={`px-6 py-2 rounded-lg text-white font-medium text-sm transition flex items-center gap-2 ${
+                  exportFormat === "pdf"
+                    ? "bg-purple-600 hover:bg-purple-700"
+                    : "bg-green-600 hover:bg-green-700"
+                } disabled:opacity-50 disabled:cursor-not-allowed`}
+              >
+                {loading ? (
+                  <>
+                    <FiLoader className="w-4 h-4 animate-spin" /> Generating...
+                  </>
+                ) : (
+                  <>
+                    <FiDownload className="w-4 h-4" /> Generate{" "}
+                    {exportFormat === "pdf" ? "PDF" : "Excel"}
+                  </>
+                )}
+              </button>
             </div>
           </div>
         </div>

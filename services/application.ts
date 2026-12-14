@@ -1,4 +1,4 @@
-// services/application.ts - COMPLETE FIXED WITH PRODUCTION SUPPORT + NAME SORT + COMPRESSION
+// services/application.ts - COMPLETE (NO EMAIL REQUIRED)
 import api from "./api";
 import { compressImage } from "@/lib/imageCompression";
 
@@ -36,7 +36,7 @@ export interface ApplicationData {
   firstName: string;
   lastName: string;
   middleName?: string;
-  email: string;
+  email?: string; // ✅ NOW OPTIONAL
   phoneNumber: string;
   buildingId: string;
   tower: string;
@@ -237,13 +237,19 @@ export const getAllApplicationsUnlimited = async (): Promise<any[]> => {
 };
 
 // ============ SUBMIT APPLICATION - WITH IMAGE COMPRESSION ============
+// ✅ EMAIL IS NOW OPTIONAL - no crash if missing/empty
 export const submitApplication = async (data: ApplicationData) => {
   try {
     const formData = new FormData();
 
     formData.append("firstName", data.firstName.trim());
     formData.append("lastName", data.lastName.trim());
-    formData.append("email", data.email.trim().toLowerCase());
+
+    // ✅ EMAIL IS OPTIONAL - only append if provided and non-empty
+    if (data.email && data.email.trim()) {
+      formData.append("email", data.email.trim().toLowerCase());
+    }
+
     formData.append("phoneNumber", data.phoneNumber.trim());
     formData.append("buildingId", data.buildingId);
     formData.append("floor", data.floor.trim());
@@ -382,7 +388,12 @@ export const updateApplication = async (
   if (data.lastName) formData.append("lastName", data.lastName);
   if (data.middleName !== undefined)
     formData.append("middleName", data.middleName || "");
-  if (data.email) formData.append("email", data.email);
+
+  // ✅ EMAIL IS OPTIONAL
+  if (data.email !== undefined) {
+    formData.append("email", data.email ? data.email.trim() : "");
+  }
+
   if (data.phoneNumber) formData.append("phoneNumber", data.phoneNumber);
   if (data.buildingId) formData.append("buildingId", data.buildingId);
   if (data.tower !== undefined) formData.append("tower", data.tower || "");
