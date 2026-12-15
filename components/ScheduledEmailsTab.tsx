@@ -1,4 +1,4 @@
-// components/ScheduledEmailsTab.tsx - COMPLETE FIXED (schedule email + building & month filters)
+// components/ScheduledEmailsTab.tsx - COMPLETE FIXED (schedule email + building & month & plan filters)
 "use client";
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -91,6 +91,9 @@ export default function ScheduledEmailsTab({
   const [refreshing, setRefreshing] = useState(false);
   const [processing, setProcessing] = useState(false);
 
+  // ✅ NEW: Plan filter for the customer list
+  const [planFilter, setPlanFilter] = useState<string>("all");
+
   const isMounted = useRef(false);
   const schedulesFetchInFlight = useRef(false);
   const statsFetchInFlight = useRef(false);
@@ -124,6 +127,8 @@ export default function ScheduledEmailsTab({
     locationFilter: "all" as "all" | "breeze" | "sil" | "other",
     // ✅ NEW: Specific building selection
     buildingFilter: "all" as string,
+    // ✅ NEW: Plan filter
+    planFilter: "all" as string,
     recurringEnabled: false,
     recurringFrequency: "weekly" as "daily" | "weekly" | "monthly",
     recurringInterval: 1,
@@ -411,18 +416,20 @@ export default function ScheduledEmailsTab({
     if (localDate <= new Date())
       return toast.error("Scheduled time must be in the future");
 
-    // ✅ FIX: Allow location filter OR specific building filter without manual selection
+    // ✅ FIX: Allow location filter OR specific building filter OR plan filter without manual selection
     const usingLocationFilter = scheduleForm.locationFilter !== "all";
     const usingBuildingFilter = scheduleForm.buildingFilter !== "all";
+    const usingPlanFilter = scheduleForm.planFilter !== "all";
     const applicationIds = scheduleForm.selectedCustomerIds;
 
     if (
       !usingLocationFilter &&
       !usingBuildingFilter &&
+      !usingPlanFilter &&
       applicationIds.length === 0
     ) {
       return toast.error(
-        "Please select at least one customer or use a location/building filter",
+        "Please select at least one customer or use a location/building/plan filter",
       );
     }
 
@@ -447,33 +454,44 @@ export default function ScheduledEmailsTab({
       // (no error — backend will use billType)
     }
 
-    // ✅ FIX: totalRecipients for location/building filter
+    // ✅ FIX: totalRecipients for location/building/plan filter
+    const matchesPlanFilter = (c: any) => {
+      if (scheduleForm.planFilter === "all") return true;
+      const planName = c.planName || (c.plan && (c.plan.name || c.plan)) || "";
+      return (
+        String(planName).toLowerCase().trim() ===
+        scheduleForm.planFilter.toLowerCase().trim()
+      );
+    };
+
     const totalRecipientsForFilter = usingBuildingFilter
       ? customers.filter(
           (c) =>
             (c.buildingName || "").toLowerCase() ===
-            scheduleForm.buildingFilter.toLowerCase(),
+              scheduleForm.buildingFilter.toLowerCase() && matchesPlanFilter(c),
         ).length
       : usingLocationFilter
-        ? filteredCustomers.filter((c) => {
+        ? customers.filter((c) => {
             const b = (c.buildingName || "").toLowerCase();
+            let locOk = true;
             if (scheduleForm.locationFilter === "breeze")
-              return b.includes("breeze");
-            if (scheduleForm.locationFilter === "sil")
-              return b.includes("sil") || b.includes("silk");
-            if (scheduleForm.locationFilter === "other")
-              return (
+              locOk = b.includes("breeze");
+            else if (scheduleForm.locationFilter === "sil")
+              locOk = b.includes("sil") || b.includes("silk");
+            else if (scheduleForm.locationFilter === "other")
+              locOk =
                 !b.includes("breeze") &&
                 !b.includes("sil") &&
-                !b.includes("silk")
-              );
-            return true;
+                !b.includes("silk");
+            return locOk && matchesPlanFilter(c);
           }).length
-        : applicationIds.length;
+        : usingPlanFilter
+          ? customers.filter((c) => matchesPlanFilter(c)).length
+          : applicationIds.length;
 
     if (totalRecipientsForFilter === 0) {
       return toast.error(
-        "No customers match the current selection / location / building filter",
+        "No customers match the current selection / location / building / plan filter",
       );
     }
 
@@ -495,6 +513,7 @@ export default function ScheduledEmailsTab({
         scheduledFor: utcISOString,
         locationFilter: scheduleForm.locationFilter,
         buildingFilter: scheduleForm.buildingFilter,
+        planFilter: scheduleForm.planFilter,
         recurring: {
           enabled: scheduleForm.recurringEnabled,
           frequency: scheduleForm.recurringFrequency,
@@ -547,6 +566,7 @@ export default function ScheduledEmailsTab({
       scheduledFor: "",
       locationFilter: "all",
       buildingFilter: "all",
+      planFilter: "all",
       recurringEnabled: false,
       recurringFrequency: "weekly",
       recurringInterval: 1,
@@ -558,6 +578,7 @@ export default function ScheduledEmailsTab({
     setCustomerBills({});
     setExpandedCustomerBills(null);
     setSelectedTemplateId("");
+    setPlanFilter("all");
   };
 
   // ==================== CANCEL / DELETE / PROCESS ====================
@@ -674,6 +695,21 @@ export default function ScheduledEmailsTab({
     return Array.from(buildings).sort();
   }, [customers]);
 
+  // ✅ NEW: Get unique plan names from customers
+  const uniquePlans = useMemo(() => {
+    const plans = new Set<string>();
+    customers.forEach((c: any) => {
+      const planName =
+        c.planName ||
+        (c.plan && (typeof c.plan === "string" ? c.plan : c.plan.name)) ||
+        "";
+      if (planName && String(planName).trim()) {
+        plans.add(String(planName).trim());
+      }
+    });
+    return Array.from(plans).sort();
+  }, [customers]);
+
   // ==================== DERIVED ====================
   const filteredCustomers = useMemo(() => {
     return customers.filter((c) => {
@@ -705,9 +741,24 @@ export default function ScheduledEmailsTab({
           (c.buildingName || "").toLowerCase() === buildingFilter.toLowerCase();
       }
 
-      return matchesSearch && matchesBuilding;
+      // ✅ NEW: plan filter
+      let matchesPlan = true;
+      if (planFilter !== "all") {
+        const planName =
+          c.planName ||
+          ((c as any).plan &&
+            (typeof (c as any).plan === "string"
+              ? (c as any).plan
+              : (c as any).plan.name)) ||
+          "";
+        matchesPlan =
+          String(planName).toLowerCase().trim() ===
+          planFilter.toLowerCase().trim();
+      }
+
+      return matchesSearch && matchesBuilding && matchesPlan;
     });
-  }, [customers, searchTerm, buildingFilter]);
+  }, [customers, searchTerm, buildingFilter, planFilter]);
 
   const breezeCount = useMemo(
     () =>
@@ -896,6 +947,12 @@ export default function ScheduledEmailsTab({
                             🏢 {(schedule as any).buildingFilter}
                           </span>
                         )}
+                      {(schedule as any).planFilter &&
+                        (schedule as any).planFilter !== "all" && (
+                          <span className="px-2 py-1 text-xs font-medium rounded-full bg-teal-100 text-teal-700">
+                            📦 {(schedule as any).planFilter}
+                          </span>
+                        )}
                       <span className="px-2 py-1 text-xs font-medium rounded-full bg-gray-100 text-gray-700">
                         {senderIcon} {senderLabel}
                       </span>
@@ -1078,6 +1135,40 @@ export default function ScheduledEmailsTab({
                         </div>
                       </div>
                     )}
+
+                    {/* ✅ NEW: Plan filter chips */}
+                    {uniquePlans.length > 0 && (
+                      <div className="mt-2">
+                        <p className="text-xs text-gray-500 mb-1">
+                          📦 Plan filter:
+                        </p>
+                        <div className="flex gap-1 flex-wrap">
+                          <button
+                            onClick={() => setPlanFilter("all")}
+                            className={`px-2 py-1 text-xs rounded-full border transition-colors ${
+                              planFilter === "all"
+                                ? "bg-teal-600 text-white border-teal-600"
+                                : "bg-white text-gray-700 border-gray-300 hover:bg-gray-50"
+                            }`}
+                          >
+                            All Plans
+                          </button>
+                          {uniquePlans.map((plan) => (
+                            <button
+                              key={plan}
+                              onClick={() => setPlanFilter(plan)}
+                              className={`px-2 py-1 text-xs rounded-full border transition-colors ${
+                                planFilter === plan
+                                  ? "bg-teal-600 text-white border-teal-600"
+                                  : "bg-white text-gray-700 border-gray-300 hover:bg-gray-50"
+                              }`}
+                            >
+                              📦 {plan}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <input
@@ -1198,6 +1289,14 @@ export default function ScheduledEmailsTab({
                                 {customer.buildingName && (
                                   <p className="text-xs text-gray-400 mt-0.5">
                                     🏢 {customer.buildingName}
+                                  </p>
+                                )}
+                                {(customer.planName ||
+                                  (customer as any).plan?.name) && (
+                                  <p className="text-xs text-gray-400 mt-0.5">
+                                    📦{" "}
+                                    {customer.planName ||
+                                      (customer as any).plan?.name}
                                   </p>
                                 )}
 
@@ -1630,6 +1729,34 @@ export default function ScheduledEmailsTab({
                     </p>
                   </div>
 
+                  {/* ✅ NEW: Plan filter for the schedule */}
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">
+                      📦 Plan Filter (optional)
+                    </label>
+                    <select
+                      className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                      value={scheduleForm.planFilter}
+                      onChange={(e) =>
+                        setScheduleForm({
+                          ...scheduleForm,
+                          planFilter: e.target.value,
+                        })
+                      }
+                    >
+                      <option value="all">All Plans</option>
+                      {uniquePlans.map((plan) => (
+                        <option key={plan} value={plan}>
+                          {plan}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-xs text-gray-500 mt-1">
+                      Select a specific plan to target only customers on that
+                      plan.
+                    </p>
+                  </div>
+
                   <div className="space-y-2">
                     <label className="flex items-center cursor-pointer">
                       <input
@@ -1770,6 +1897,7 @@ export default function ScheduledEmailsTab({
                     loading ||
                     (scheduleForm.locationFilter === "all" &&
                       scheduleForm.buildingFilter === "all" &&
+                      scheduleForm.planFilter === "all" &&
                       scheduleForm.selectedCustomerIds.length === 0)
                   }
                   className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
@@ -1781,9 +1909,11 @@ export default function ScheduledEmailsTab({
                       <span>📅</span> Schedule Email (
                       {scheduleForm.buildingFilter !== "all"
                         ? `🏢 ${scheduleForm.buildingFilter}`
-                        : scheduleForm.locationFilter !== "all"
-                          ? `${scheduleForm.locationFilter.toUpperCase()} filter`
-                          : `${scheduleForm.selectedCustomerIds.length} customers`}
+                        : scheduleForm.planFilter !== "all"
+                          ? `📦 ${scheduleForm.planFilter}`
+                          : scheduleForm.locationFilter !== "all"
+                            ? `${scheduleForm.locationFilter.toUpperCase()} filter`
+                            : `${scheduleForm.selectedCustomerIds.length} customers`}
                       {totalSelectedBills > 0 &&
                         `, ${totalSelectedBills} bills`}
                       )
