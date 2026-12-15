@@ -1,4 +1,4 @@
-// services/emailService.ts - COMPLETE FIXED VERSION WITH PLAN SUPPORT
+// frontend/src/services/emailService.ts - COMPLETE FIXED VERSION
 
 import api from "./api";
 
@@ -17,6 +17,17 @@ export interface SenderOption {
   icon?: string;
 }
 
+export interface UnpaidBill {
+  _id: string;
+  invoiceNumber: string;
+  total: number;
+  dueDate: string;
+  status: string;
+  isInstallationBill: boolean;
+  isProRated: boolean;
+  createdAt: string;
+}
+
 export interface Customer {
   _id: string;
   applicationId: string;
@@ -32,11 +43,13 @@ export interface Customer {
   lastBillAmount: number;
   lastBillStatus: string | null;
   location: string;
-  // ✅ PLAN FIELDS
+  // PLAN FIELDS
   planId?: string;
   planName?: string;
   planPrice?: number;
   planSpeed?: string;
+  // NEW: unpaid bills for bulk picker
+  unpaidBills?: UnpaidBill[];
   _fetchedAt?: string;
 }
 
@@ -188,7 +201,9 @@ class EmailService {
     location?: string;
     building?: string;
     plan?: string;
-  }): Promise<Customer[]> {
+    billingMonth?: string;
+    unpaidOnly?: boolean;
+  }): Promise<{ data: Customer[]; total: number; truncated: boolean }> {
     try {
       const queryParams = new URLSearchParams();
       if (params?.search) queryParams.append("search", params.search);
@@ -202,14 +217,45 @@ class EmailService {
         queryParams.append("building", params.building);
       if (params?.plan && params.plan !== "all")
         queryParams.append("plan", params.plan);
+      if (params?.billingMonth && params.billingMonth !== "all")
+        queryParams.append("billingMonth", params.billingMonth);
+      if (params?.unpaidOnly) queryParams.append("unpaidOnly", "true");
       queryParams.append("_t", Date.now().toString());
 
       const response = await api.get(
         `/manual-email/customers?${queryParams.toString()}`,
       );
-      return response.data.data || [];
+      return {
+        data: response.data.data || [],
+        total: response.data.total ?? (response.data.data || []).length,
+        truncated: !!response.data.truncated,
+      };
     } catch (error) {
       console.error("Failed to get customers:", error);
+      throw error;
+    }
+  }
+
+  async getUnpaidBillsForCustomers(params?: {
+    applicationIds?: string[];
+    billingMonth?: string;
+  }): Promise<Record<string, UnpaidBill[]>> {
+    try {
+      const queryParams = new URLSearchParams();
+      if (params?.applicationIds && params.applicationIds.length > 0) {
+        queryParams.append("applicationIds", params.applicationIds.join(","));
+      }
+      if (params?.billingMonth && params.billingMonth !== "all") {
+        queryParams.append("billingMonth", params.billingMonth);
+      }
+      queryParams.append("_t", Date.now().toString());
+
+      const response = await api.get(
+        `/manual-email/customers/unpaid-bills?${queryParams.toString()}`,
+      );
+      return response.data.data || {};
+    } catch (error) {
+      console.error("Failed to get unpaid bills:", error);
       throw error;
     }
   }
@@ -254,7 +300,9 @@ class EmailService {
     message: string;
     richTextContent?: string;
     includeBilling: boolean;
-    billType: "unpaid" | "latest" | "installation";
+    billType?: "unpaid" | "latest" | "installation";
+    billIdsByCustomer?: Record<string, string[]>;
+    billingMonth?: string;
     sendCopyToAdmin?: boolean;
     useAdminSender?: boolean;
     senderType?: SenderType;

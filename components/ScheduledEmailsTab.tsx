@@ -1,4 +1,4 @@
-// components/ScheduledEmailsTab.tsx - COMPLETE WITH DELETE & LATEST FIRST
+// components/ScheduledEmailsTab.tsx - COMPLETE FIXED (schedule email + building & month filters)
 "use client";
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -50,6 +50,28 @@ interface ScheduledEmailsTabProps {
   onRefresh: () => Promise<void>;
 }
 
+// ============================================================
+// ✅ FIX: Get local datetime-local string for `min` attribute
+//    (NOT toISOString which is UTC and shows a past min in PH)
+// ============================================================
+function getLocalMinDateTime(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+}
+
+// ============================================================
+// ✅ FIX: Convert datetime-local (local tz) -> ISO UTC string
+//    Date() already interprets datetime-local as local time,
+//    so toISOString() gives the correct UTC representation.
+// ============================================================
+function localDateTimeToISO(local: string): string | null {
+  if (!local) return null;
+  const d = new Date(local);
+  if (isNaN(d.getTime())) return null;
+  return d.toISOString();
+}
+
 export default function ScheduledEmailsTab({
   customers,
   customersLoading,
@@ -66,6 +88,8 @@ export default function ScheduledEmailsTab({
   const [buildingFilter, setBuildingFilter] = useState<string>("all");
   const [templates, setTemplates] = useState<EmailTemplate[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
+  const [refreshing, setRefreshing] = useState(false);
+  const [processing, setProcessing] = useState(false);
 
   const isMounted = useRef(false);
   const schedulesFetchInFlight = useRef(false);
@@ -82,6 +106,11 @@ export default function ScheduledEmailsTab({
     string | null
   >(null);
 
+  // ✅ NEW: Bill month filter per customer
+  const [billMonthFilterPerCustomer, setBillMonthFilterPerCustomer] = useState<
+    Record<string, string>
+  >({});
+
   const [scheduleForm, setScheduleForm] = useState({
     name: "",
     subject: "",
@@ -93,6 +122,8 @@ export default function ScheduledEmailsTab({
     senderType: "collection" as SenderType,
     scheduledFor: "",
     locationFilter: "all" as "all" | "breeze" | "sil" | "other",
+    // ✅ NEW: Specific building selection
+    buildingFilter: "all" as string,
     recurringEnabled: false,
     recurringFrequency: "weekly" as "daily" | "weekly" | "monthly",
     recurringInterval: 1,
@@ -100,6 +131,7 @@ export default function ScheduledEmailsTab({
     selectedCustomerIds: [] as string[],
   });
 
+  // ==================== FETCH SCHEDULES ====================
   const fetchSchedules = useCallback(async () => {
     if (schedulesFetchInFlight.current) return;
     schedulesFetchInFlight.current = true;
@@ -109,8 +141,19 @@ export default function ScheduledEmailsTab({
         page,
         limit: 20,
       });
-      setSchedules(result.data || []);
-      setTotalPages(result.totalPages || 1);
+
+      // ✅ FIX: latest-first sort by scheduledFor
+      const list: ScheduledEmail[] = Array.isArray(result?.data)
+        ? result.data
+        : [];
+      list.sort((a, b) => {
+        const da = new Date(a.scheduledFor || a.createdAt || 0).getTime();
+        const db = new Date(b.scheduledFor || b.createdAt || 0).getTime();
+        return db - da;
+      });
+
+      setSchedules(list);
+      setTotalPages(result?.totalPages || 1);
     } catch (error) {
       console.error("Failed to load schedules:", error);
       toast.error("Failed to load scheduled emails");
@@ -132,6 +175,15 @@ export default function ScheduledEmailsTab({
     }
   }, []);
 
+  const loadTemplates = useCallback(async () => {
+    try {
+      const data = await emailService.getTemplates();
+      setTemplates(data || []);
+    } catch (error) {
+      console.error("Failed to load templates:", error);
+    }
+  }, []);
+
   useEffect(() => {
     if (isMounted.current) return;
     isMounted.current = true;
@@ -146,6 +198,7 @@ export default function ScheduledEmailsTab({
     return () => {
       isMounted.current = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -159,15 +212,21 @@ export default function ScheduledEmailsTab({
     return () => clearTimeout(delayDebounceFn);
   }, [selectedStatus, page, fetchSchedules]);
 
-  const loadTemplates = useCallback(async () => {
-    try {
-      const data = await emailService.getTemplates();
-      setTemplates(data || []);
-    } catch (error) {
-      console.error("Failed to load templates:", error);
-    }
-  }, []);
+  // ==================== REFRESH ALL ====================
+  const refreshAll = useCallback(
+    async (silent = false) => {
+      if (!silent) setRefreshing(true);
+      try {
+        await Promise.all([fetchSchedules(), fetchStats()]);
+        if (onRefresh) await onRefresh();
+      } finally {
+        if (!silent) setRefreshing(false);
+      }
+    },
+    [fetchSchedules, fetchStats, onRefresh],
+  );
 
+  // ==================== BILLS ====================
   const loadBillsForCustomer = useCallback(
     async (applicationId: string) => {
       if (customerBills[applicationId]) {
@@ -195,6 +254,52 @@ export default function ScheduledEmailsTab({
     [customerBills, expandedCustomerBills],
   );
 
+  // ✅ NEW: Get unique months from a customer's bills
+  const getBillMonthsForCustomer = useCallback(
+    (applicationId: string): string[] => {
+      const bills = customerBills[applicationId] || [];
+      const months = new Set<string>();
+      bills.forEach((bill) => {
+        const dateStr = bill.dueDate || bill.createdAt;
+        if (dateStr) {
+          const d = new Date(dateStr);
+          if (!isNaN(d.getTime())) {
+            const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+            months.add(key);
+          }
+        }
+      });
+      return Array.from(months).sort().reverse();
+    },
+    [customerBills],
+  );
+
+  // ✅ NEW: Filter bills by selected month for a customer
+  const getFilteredBillsForCustomer = useCallback(
+    (applicationId: string): Bill[] => {
+      const bills = customerBills[applicationId] || [];
+      const monthFilter = billMonthFilterPerCustomer[applicationId];
+      if (!monthFilter || monthFilter === "all") return bills;
+      return bills.filter((bill) => {
+        const dateStr = bill.dueDate || bill.createdAt;
+        if (!dateStr) return false;
+        const d = new Date(dateStr);
+        if (isNaN(d.getTime())) return false;
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+        return key === monthFilter;
+      });
+    },
+    [customerBills, billMonthFilterPerCustomer],
+  );
+
+  // ✅ NEW: Format month key for display
+  const formatMonthKey = (key: string): string => {
+    if (!key || key === "all") return "All Months";
+    const [year, month] = key.split("-");
+    const d = new Date(parseInt(year), parseInt(month) - 1, 1);
+    return d.toLocaleString("en-US", { month: "long", year: "numeric" });
+  };
+
   const toggleBillSelection = (applicationId: string, billId: string) => {
     setSelectedBillsPerCustomer((prev) => {
       const current = prev[applicationId] || [];
@@ -206,7 +311,7 @@ export default function ScheduledEmailsTab({
   };
 
   const selectAllBillsForCustomer = (applicationId: string) => {
-    const bills = customerBills[applicationId] || [];
+    const bills = getFilteredBillsForCustomer(applicationId);
     setSelectedBillsPerCustomer((prev) => ({
       ...prev,
       [applicationId]: bills.map((b) => b._id),
@@ -230,6 +335,11 @@ export default function ScheduledEmailsTab({
           delete updated[customerId];
           return updated;
         });
+        setBillMonthFilterPerCustomer((monthPrev) => {
+          const updated = { ...monthPrev };
+          delete updated[customerId];
+          return updated;
+        });
         if (expandedCustomerBills === customerId)
           setExpandedCustomerBills(null);
       }
@@ -239,37 +349,50 @@ export default function ScheduledEmailsTab({
   };
 
   const selectAllCustomers = () => {
-    const allIds = filteredCustomers.map((c) => c.applicationId);
+    const allIds = filteredCustomers
+      .map((c) => c.applicationId)
+      .filter(Boolean);
     setScheduleForm((prev) => ({ ...prev, selectedCustomerIds: allIds }));
   };
 
   const deselectAllCustomers = () => {
     setScheduleForm((prev) => ({ ...prev, selectedCustomerIds: [] }));
     setSelectedBillsPerCustomer({});
+    setBillMonthFilterPerCustomer({});
     setExpandedCustomerBills(null);
   };
 
+  // ==================== TEMPLATE APPLY ====================
   const handleTemplateSelect = (templateId: string) => {
     setSelectedTemplateId(templateId);
     if (!templateId) return;
     const template = templates.find((t) => t.id === templateId);
     if (template) {
+      const msg = template.message || "";
+      const hasHtml = /<[a-z][\s\S]*>/i.test(msg);
+      let rich = msg;
+      let plain = msg;
+      if (hasHtml) {
+        rich = msg;
+        const div = document.createElement("div");
+        div.innerHTML = msg;
+        plain = div.textContent || "";
+      } else {
+        rich = msg.replace(/\n/g, "<br>");
+        plain = msg;
+      }
       setScheduleForm((prev) => ({
         ...prev,
         subject: template.subject,
-        message: template.message,
-        richTextContent: template.message,
+        message: plain,
+        richTextContent: rich,
         includeBilling: template.includeBillingDefault,
       }));
       toast.success(`Template "${template.name}" applied`);
     }
   };
 
-  const convertLocalToUTC = (localDatetime: string): string => {
-    const localDate = new Date(localDatetime);
-    return localDate.toISOString();
-  };
-
+  // ==================== SAVE SCHEDULE ====================
   const handleScheduleEmail = async () => {
     if (!scheduleForm.name.trim())
       return toast.error("Please enter a schedule name");
@@ -280,64 +403,132 @@ export default function ScheduledEmailsTab({
     if (!scheduleForm.scheduledFor)
       return toast.error("Please select a date and time");
 
+    // ✅ FIX: proper timezone conversion
+    const utcISOString = localDateTimeToISO(scheduleForm.scheduledFor);
+    if (!utcISOString) return toast.error("Invalid date/time");
+
     const localDate = new Date(scheduleForm.scheduledFor);
     if (localDate <= new Date())
       return toast.error("Scheduled time must be in the future");
 
+    // ✅ FIX: Allow location filter OR specific building filter without manual selection
+    const usingLocationFilter = scheduleForm.locationFilter !== "all";
+    const usingBuildingFilter = scheduleForm.buildingFilter !== "all";
     const applicationIds = scheduleForm.selectedCustomerIds;
-    if (applicationIds.length === 0)
-      return toast.error("Please select at least one customer");
 
+    if (
+      !usingLocationFilter &&
+      !usingBuildingFilter &&
+      applicationIds.length === 0
+    ) {
+      return toast.error(
+        "Please select at least one customer or use a location/building filter",
+      );
+    }
+
+    // ✅ FIX: Only enforce bill selection when includeBilling AND specific bills
     const allSelectedBillIds: string[] = [];
     Object.values(selectedBillsPerCustomer).forEach((billIds) => {
       allSelectedBillIds.push(...billIds);
     });
 
-    if (scheduleForm.includeBilling && allSelectedBillIds.length === 0) {
+    if (
+      scheduleForm.includeBilling &&
+      usingLocationFilter &&
+      allSelectedBillIds.length === 0
+    ) {
+      // With location filter, bills are auto-selected by billType — that's OK
+    } else if (
+      scheduleForm.includeBilling &&
+      !usingLocationFilter &&
+      allSelectedBillIds.length === 0
+    ) {
+      // With manual customers, fall back to billType-based selection
+      // (no error — backend will use billType)
+    }
+
+    // ✅ FIX: totalRecipients for location/building filter
+    const totalRecipientsForFilter = usingBuildingFilter
+      ? customers.filter(
+          (c) =>
+            (c.buildingName || "").toLowerCase() ===
+            scheduleForm.buildingFilter.toLowerCase(),
+        ).length
+      : usingLocationFilter
+        ? filteredCustomers.filter((c) => {
+            const b = (c.buildingName || "").toLowerCase();
+            if (scheduleForm.locationFilter === "breeze")
+              return b.includes("breeze");
+            if (scheduleForm.locationFilter === "sil")
+              return b.includes("sil") || b.includes("silk");
+            if (scheduleForm.locationFilter === "other")
+              return (
+                !b.includes("breeze") &&
+                !b.includes("sil") &&
+                !b.includes("silk")
+              );
+            return true;
+          }).length
+        : applicationIds.length;
+
+    if (totalRecipientsForFilter === 0) {
       return toast.error(
-        "Please select at least one bill for at least one customer, or uncheck 'Include Billing'",
+        "No customers match the current selection / location / building filter",
       );
     }
 
     try {
       setLoading(true);
-      const utcISOString = convertLocalToUTC(scheduleForm.scheduledFor);
+      const toastId = toast.loading("Scheduling email...");
 
-      await emailService.scheduleEmail({
-        name: scheduleForm.name,
+      const payload: any = {
+        name: scheduleForm.name.trim(),
         applicationIds,
         subject: scheduleForm.subject,
-        message: scheduleForm.message,
-        richTextContent: scheduleForm.richTextContent,
+        message: scheduleForm.richTextContent || scheduleForm.message,
+        richTextContent: scheduleForm.richTextContent || scheduleForm.message,
         includeBilling: scheduleForm.includeBilling,
-        billIds: allSelectedBillIds.length > 0 ? allSelectedBillIds : undefined,
         billType: scheduleForm.billType,
         sendCopyToAdmin: scheduleForm.sendCopyToAdmin,
         senderType: scheduleForm.senderType,
+        useAdminSender: scheduleForm.senderType === "admin",
         scheduledFor: utcISOString,
         locationFilter: scheduleForm.locationFilter,
+        buildingFilter: scheduleForm.buildingFilter,
         recurring: {
           enabled: scheduleForm.recurringEnabled,
           frequency: scheduleForm.recurringFrequency,
           interval: scheduleForm.recurringInterval,
           endDate: scheduleForm.recurringEndDate || undefined,
         },
-      });
+      };
+
+      // ✅ FIX: Only include billIds when actually selected
+      if (allSelectedBillIds.length > 0) {
+        payload.billIds = allSelectedBillIds;
+      }
+
+      await emailService.scheduleEmail(payload);
+
+      toast.dismiss(toastId);
 
       const senderLabel =
         SENDER_OPTIONS.find((s) => s.value === scheduleForm.senderType)
           ?.label || scheduleForm.senderType;
       toast.success(
-        `Email scheduled for ${localDate.toLocaleString()} via ${senderLabel}`,
+        `📅 Email scheduled for ${localDate.toLocaleString()} via ${senderLabel}`,
       );
+
       setShowScheduleDialog(false);
       resetForm();
-      await fetchSchedules();
-      await fetchStats();
-      await onRefresh();
+      await refreshAll(true);
     } catch (error: any) {
       console.error("Failed to schedule email:", error);
-      toast.error(error.response?.data?.message || "Failed to schedule email");
+      toast.error(
+        error?.response?.data?.message ||
+          error?.message ||
+          "Failed to schedule email",
+      );
     } finally {
       setLoading(false);
     }
@@ -355,6 +546,7 @@ export default function ScheduledEmailsTab({
       senderType: "collection",
       scheduledFor: "",
       locationFilter: "all",
+      buildingFilter: "all",
       recurringEnabled: false,
       recurringFrequency: "weekly",
       recurringInterval: 1,
@@ -362,11 +554,13 @@ export default function ScheduledEmailsTab({
       selectedCustomerIds: [],
     });
     setSelectedBillsPerCustomer({});
+    setBillMonthFilterPerCustomer({});
     setCustomerBills({});
     setExpandedCustomerBills(null);
     setSelectedTemplateId("");
   };
 
+  // ==================== CANCEL / DELETE / PROCESS ====================
   const handleCancelSchedule = async (scheduleId: string) => {
     if (
       !window.confirm("Are you sure you want to cancel this scheduled email?")
@@ -375,11 +569,12 @@ export default function ScheduledEmailsTab({
     try {
       await emailService.cancelScheduledEmail(scheduleId);
       toast.success("Scheduled email cancelled");
-      await fetchSchedules();
-      await fetchStats();
-    } catch (error) {
+      await refreshAll(true);
+    } catch (error: any) {
       console.error("Failed to cancel schedule:", error);
-      toast.error("Failed to cancel schedule");
+      toast.error(
+        error?.response?.data?.message || "Failed to cancel schedule",
+      );
     }
   };
 
@@ -393,23 +588,54 @@ export default function ScheduledEmailsTab({
     try {
       await emailService.deleteScheduledEmail(scheduleId);
       toast.success("Scheduled email deleted");
-      await fetchSchedules();
-      await fetchStats();
-    } catch (error) {
+      await refreshAll(true);
+    } catch (error: any) {
       console.error("Failed to delete schedule:", error);
-      toast.error("Failed to delete schedule");
+      toast.error(
+        error?.response?.data?.message || "Failed to delete schedule",
+      );
     }
   };
 
+  const handleForceProcess = async () => {
+    if (
+      !window.confirm(
+        "Force-process all pending scheduled emails that are due now?",
+      )
+    )
+      return;
+    setProcessing(true);
+    try {
+      await emailService.forceProcessSchedules();
+      toast.success("Scheduled emails processed");
+      await refreshAll(true);
+    } catch (error: any) {
+      console.error("Failed to process schedules:", error);
+      toast.error(
+        error?.response?.data?.message || "Failed to process schedules",
+      );
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  // ==================== HELPERS ====================
   const formatDate = (dateString: string) => {
-    return new Date(dateString).toLocaleString("en-US", {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: true,
-    });
+    if (!dateString) return "-";
+    try {
+      const d = new Date(dateString);
+      if (isNaN(d.getTime())) return "-";
+      return d.toLocaleString("en-US", {
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+      });
+    } catch {
+      return "-";
+    }
   };
 
   const getStatusBadge = (status: string) => {
@@ -437,6 +663,18 @@ export default function ScheduledEmailsTab({
     return "bg-gray-100 text-gray-800 border-gray-300";
   };
 
+  // ✅ NEW: Get unique building names from customers
+  const uniqueBuildings = useMemo(() => {
+    const buildings = new Set<string>();
+    customers.forEach((c) => {
+      if (c.buildingName && c.buildingName.trim()) {
+        buildings.add(c.buildingName.trim());
+      }
+    });
+    return Array.from(buildings).sort();
+  }, [customers]);
+
+  // ==================== DERIVED ====================
   const filteredCustomers = useMemo(() => {
     return customers.filter((c) => {
       const matchesSearch =
@@ -461,6 +699,10 @@ export default function ScheduledEmailsTab({
           !(c.buildingName || "").toLowerCase().includes("breeze") &&
           !(c.buildingName || "").toLowerCase().includes("sil") &&
           !(c.buildingName || "").toLowerCase().includes("silk");
+      } else if (buildingFilter !== "all") {
+        // ✅ NEW: specific building filter
+        matchesBuilding =
+          (c.buildingName || "").toLowerCase() === buildingFilter.toLowerCase();
       }
 
       return matchesSearch && matchesBuilding;
@@ -501,6 +743,7 @@ export default function ScheduledEmailsTab({
     );
   }, [selectedBillsPerCustomer]);
 
+  // ==================== RENDER ====================
   return (
     <div>
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
@@ -557,7 +800,10 @@ export default function ScheduledEmailsTab({
           {["all", "pending", "sent"].map((s) => (
             <button
               key={s}
-              onClick={() => setSelectedStatus(s)}
+              onClick={() => {
+                setSelectedStatus(s);
+                setPage(1);
+              }}
               className={`px-4 py-2 rounded-lg transition-colors ${
                 selectedStatus === s
                   ? "bg-blue-600 text-white"
@@ -572,12 +818,28 @@ export default function ScheduledEmailsTab({
             </button>
           ))}
         </div>
-        <button
-          onClick={() => setShowScheduleDialog(true)}
-          className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors flex items-center gap-2"
-        >
-          <span>📅</span> Schedule Email
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => refreshAll(false)}
+            disabled={refreshing || loading}
+            className="px-3 py-2 text-sm bg-white border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 disabled:opacity-50"
+          >
+            {refreshing ? "Refreshing..." : "🔄 Refresh"}
+          </button>
+          <button
+            onClick={handleForceProcess}
+            disabled={processing}
+            className="px-3 py-2 text-sm bg-amber-600 text-white rounded-lg hover:bg-amber-700 disabled:opacity-50"
+          >
+            {processing ? "Processing..." : "⚡ Force Process"}
+          </button>
+          <button
+            onClick={() => setShowScheduleDialog(true)}
+            className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors flex items-center gap-2"
+          >
+            <span>📅</span> Schedule Email
+          </button>
+        </div>
       </div>
 
       {loading ? (
@@ -589,7 +851,7 @@ export default function ScheduledEmailsTab({
           <p className="text-4xl mb-4">📭</p>
           <p className="text-gray-500">No scheduled emails found</p>
           <p className="text-sm text-gray-400 mt-2">
-            Click "Schedule Email" to create one
+            Click &quot;Schedule Email&quot; to create one
           </p>
         </div>
       ) : (
@@ -626,6 +888,12 @@ export default function ScheduledEmailsTab({
                         schedule.locationFilter !== "all" && (
                           <span className="px-2 py-1 text-xs font-medium rounded-full bg-blue-100 text-blue-700">
                             📍 {schedule.locationFilter.toUpperCase()}
+                          </span>
+                        )}
+                      {(schedule as any).buildingFilter &&
+                        (schedule as any).buildingFilter !== "all" && (
+                          <span className="px-2 py-1 text-xs font-medium rounded-full bg-indigo-100 text-indigo-700">
+                            🏢 {(schedule as any).buildingFilter}
                           </span>
                         )}
                       <span className="px-2 py-1 text-xs font-medium rounded-full bg-gray-100 text-gray-700">
@@ -723,6 +991,7 @@ export default function ScheduledEmailsTab({
         </div>
       )}
 
+      {/* ==================== SCHEDULE DIALOG ==================== */}
       {showScheduleDialog && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
           <div className="bg-white rounded-xl max-w-6xl w-full max-h-[90vh] overflow-y-auto">
@@ -786,6 +1055,29 @@ export default function ScheduledEmailsTab({
                         </button>
                       ))}
                     </div>
+                    {/* ✅ NEW: Specific building filter chips */}
+                    {uniqueBuildings.length > 0 && (
+                      <div className="mt-2">
+                        <p className="text-xs text-gray-500 mb-1">
+                          Specific buildings:
+                        </p>
+                        <div className="flex gap-1 flex-wrap">
+                          {uniqueBuildings.map((building) => (
+                            <button
+                              key={building}
+                              onClick={() => setBuildingFilter(building)}
+                              className={`px-2 py-1 text-xs rounded-full border transition-colors ${
+                                buildingFilter === building
+                                  ? "bg-indigo-600 text-white border-indigo-600"
+                                  : "bg-white text-gray-700 border-gray-300 hover:bg-gray-50"
+                              }`}
+                            >
+                              🏢 {building}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <input
@@ -847,6 +1139,12 @@ export default function ScheduledEmailsTab({
                         const customerSelectedBills =
                           selectedBillsPerCustomer[customer.applicationId] ||
                           [];
+                        const availableMonths = getBillMonthsForCustomer(
+                          customer.applicationId,
+                        );
+                        const filteredBills = getFilteredBillsForCustomer(
+                          customer.applicationId,
+                        );
 
                         return (
                           <div
@@ -933,13 +1231,54 @@ export default function ScheduledEmailsTab({
                                     </button>
 
                                     {isExpanded && (
-                                      <div className="mt-2 space-y-1 max-h-40 overflow-y-auto bg-white rounded-lg border border-gray-200 p-2">
+                                      <div className="mt-2 space-y-1 max-h-60 overflow-y-auto bg-white rounded-lg border border-gray-200 p-2">
                                         {customerBillList.length === 0 ? (
                                           <p className="text-xs text-gray-400 text-center py-2">
                                             No bills found for this customer
                                           </p>
                                         ) : (
                                           <>
+                                            {/* ✅ NEW: Month filter dropdown */}
+                                            {availableMonths.length > 0 && (
+                                              <div className="mb-2 pb-2 border-b border-gray-100">
+                                                <label className="text-xs font-medium text-gray-600 block mb-1">
+                                                  📅 Filter by Month
+                                                </label>
+                                                <select
+                                                  className="w-full px-2 py-1 text-xs border border-gray-300 rounded-lg"
+                                                  value={
+                                                    billMonthFilterPerCustomer[
+                                                      customer.applicationId
+                                                    ] || "all"
+                                                  }
+                                                  onChange={(e) =>
+                                                    setBillMonthFilterPerCustomer(
+                                                      (prev) => ({
+                                                        ...prev,
+                                                        [customer.applicationId]:
+                                                          e.target.value,
+                                                      }),
+                                                    )
+                                                  }
+                                                >
+                                                  <option value="all">
+                                                    All Months
+                                                  </option>
+                                                  {availableMonths.map(
+                                                    (monthKey) => (
+                                                      <option
+                                                        key={monthKey}
+                                                        value={monthKey}
+                                                      >
+                                                        {formatMonthKey(
+                                                          monthKey,
+                                                        )}
+                                                      </option>
+                                                    ),
+                                                  )}
+                                                </select>
+                                              </div>
+                                            )}
                                             <div className="flex gap-2 mb-2 pb-2 border-b border-gray-100">
                                               <button
                                                 onClick={() =>
@@ -950,6 +1289,14 @@ export default function ScheduledEmailsTab({
                                                 className="text-xs text-blue-600 hover:text-blue-800"
                                               >
                                                 Select All
+                                                {billMonthFilterPerCustomer[
+                                                  customer.applicationId
+                                                ] &&
+                                                billMonthFilterPerCustomer[
+                                                  customer.applicationId
+                                                ] !== "all"
+                                                  ? ` (${formatMonthKey(billMonthFilterPerCustomer[customer.applicationId])})`
+                                                  : ""}
                                               </button>
                                               <button
                                                 onClick={() =>
@@ -962,78 +1309,85 @@ export default function ScheduledEmailsTab({
                                                 Clear
                                               </button>
                                             </div>
-                                            {customerBillList.map((bill) => (
-                                              <label
-                                                key={bill._id}
-                                                className="flex items-start gap-2 p-1.5 rounded hover:bg-gray-50 cursor-pointer"
-                                              >
-                                                <input
-                                                  type="checkbox"
-                                                  checked={customerSelectedBills.includes(
-                                                    bill._id,
-                                                  )}
-                                                  onChange={() =>
-                                                    toggleBillSelection(
-                                                      customer.applicationId,
+                                            {filteredBills.length === 0 ? (
+                                              <p className="text-xs text-gray-400 text-center py-2">
+                                                No bills match the selected
+                                                month
+                                              </p>
+                                            ) : (
+                                              filteredBills.map((bill) => (
+                                                <label
+                                                  key={bill._id}
+                                                  className="flex items-start gap-2 p-1.5 rounded hover:bg-gray-50 cursor-pointer"
+                                                >
+                                                  <input
+                                                    type="checkbox"
+                                                    checked={customerSelectedBills.includes(
                                                       bill._id,
-                                                    )
-                                                  }
-                                                  className="w-3.5 h-3.5 mt-0.5 text-blue-600 rounded focus:ring-blue-500"
-                                                />
-                                                <div className="flex-1 min-w-0">
-                                                  <div className="flex justify-between items-start gap-2">
-                                                    <span className="text-xs font-medium text-gray-800 truncate">
-                                                      {bill.invoiceNumber ||
-                                                        "N/A"}
-                                                    </span>
-                                                    <span className="text-xs font-bold text-red-600 whitespace-nowrap">
-                                                      ₱
-                                                      {(
-                                                        bill.total || 0
-                                                      ).toLocaleString(
-                                                        undefined,
-                                                        {
-                                                          minimumFractionDigits: 2,
-                                                          maximumFractionDigits: 2,
-                                                        },
+                                                    )}
+                                                    onChange={() =>
+                                                      toggleBillSelection(
+                                                        customer.applicationId,
+                                                        bill._id,
+                                                      )
+                                                    }
+                                                    className="w-3.5 h-3.5 mt-0.5 text-blue-600 rounded focus:ring-blue-500"
+                                                  />
+                                                  <div className="flex-1 min-w-0">
+                                                    <div className="flex justify-between items-start gap-2">
+                                                      <span className="text-xs font-medium text-gray-800 truncate">
+                                                        {bill.invoiceNumber ||
+                                                          "N/A"}
+                                                      </span>
+                                                      <span className="text-xs font-bold text-red-600 whitespace-nowrap">
+                                                        ₱
+                                                        {(
+                                                          bill.total || 0
+                                                        ).toLocaleString(
+                                                          undefined,
+                                                          {
+                                                            minimumFractionDigits: 2,
+                                                            maximumFractionDigits: 2,
+                                                          },
+                                                        )}
+                                                      </span>
+                                                    </div>
+                                                    <div className="flex flex-wrap gap-1 mt-0.5">
+                                                      <span className="text-[10px] text-gray-500">
+                                                        Due:{" "}
+                                                        {bill.dueDate
+                                                          ? new Date(
+                                                              bill.dueDate,
+                                                            ).toLocaleDateString()
+                                                          : "N/A"}
+                                                      </span>
+                                                      <span
+                                                        className={`text-[10px] px-1 rounded ${
+                                                          bill.status === "paid"
+                                                            ? "bg-green-100 text-green-700"
+                                                            : bill.status ===
+                                                                "overdue"
+                                                              ? "bg-red-100 text-red-700"
+                                                              : "bg-yellow-100 text-yellow-700"
+                                                        }`}
+                                                      >
+                                                        {bill.status}
+                                                      </span>
+                                                      {bill.isInstallationBill && (
+                                                        <span className="text-[10px] px-1 rounded bg-orange-100 text-orange-700">
+                                                          Installation
+                                                        </span>
                                                       )}
-                                                    </span>
+                                                      {bill.isProRated && (
+                                                        <span className="text-[10px] px-1 rounded bg-purple-100 text-purple-700">
+                                                          Pro-rated
+                                                        </span>
+                                                      )}
+                                                    </div>
                                                   </div>
-                                                  <div className="flex flex-wrap gap-1 mt-0.5">
-                                                    <span className="text-[10px] text-gray-500">
-                                                      Due:{" "}
-                                                      {bill.dueDate
-                                                        ? new Date(
-                                                            bill.dueDate,
-                                                          ).toLocaleDateString()
-                                                        : "N/A"}
-                                                    </span>
-                                                    <span
-                                                      className={`text-[10px] px-1 rounded ${
-                                                        bill.status === "paid"
-                                                          ? "bg-green-100 text-green-700"
-                                                          : bill.status ===
-                                                              "overdue"
-                                                            ? "bg-red-100 text-red-700"
-                                                            : "bg-yellow-100 text-yellow-700"
-                                                      }`}
-                                                    >
-                                                      {bill.status}
-                                                    </span>
-                                                    {bill.isInstallationBill && (
-                                                      <span className="text-[10px] px-1 rounded bg-orange-100 text-orange-700">
-                                                        Installation
-                                                      </span>
-                                                    )}
-                                                    {bill.isProRated && (
-                                                      <span className="text-[10px] px-1 rounded bg-purple-100 text-purple-700">
-                                                        Pro-rated
-                                                      </span>
-                                                    )}
-                                                  </div>
-                                                </div>
-                                              </label>
-                                            ))}
+                                                </label>
+                                              ))
+                                            )}
                                           </>
                                         )}
                                       </div>
@@ -1139,7 +1493,7 @@ export default function ScheduledEmailsTab({
 
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-1">
-                      Schedule Date & Time * (Philippines Time)
+                      Schedule Date &amp; Time * (Philippines Time)
                     </label>
                     <input
                       type="datetime-local"
@@ -1151,7 +1505,8 @@ export default function ScheduledEmailsTab({
                           scheduledFor: e.target.value,
                         })
                       }
-                      min={new Date().toISOString().slice(0, 16)}
+                      // ✅ FIX: use local min instead of UTC toISOString
+                      min={getLocalMinDateTime()}
                     />
                     <p className="text-xs text-gray-500 mt-1">
                       🕐 Timezone:{" "}
@@ -1248,6 +1603,33 @@ export default function ScheduledEmailsTab({
                     </div>
                   </div>
 
+                  {/* ✅ NEW: Specific building filter for the schedule */}
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">
+                      🏢 Specific Building (optional)
+                    </label>
+                    <select
+                      className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                      value={scheduleForm.buildingFilter}
+                      onChange={(e) =>
+                        setScheduleForm({
+                          ...scheduleForm,
+                          buildingFilter: e.target.value,
+                        })
+                      }
+                    >
+                      <option value="all">All Buildings</option>
+                      {uniqueBuildings.map((building) => (
+                        <option key={building} value={building}>
+                          {building}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-xs text-gray-500 mt-1">
+                      Select a specific building to target only its customers.
+                    </p>
+                  </div>
+
                   <div className="space-y-2">
                     <label className="flex items-center cursor-pointer">
                       <input
@@ -1262,6 +1644,7 @@ export default function ScheduledEmailsTab({
                           });
                           if (!newIncludeBilling) {
                             setSelectedBillsPerCustomer({});
+                            setBillMonthFilterPerCustomer({});
                             setExpandedCustomerBills(null);
                           }
                         }}
@@ -1384,7 +1767,10 @@ export default function ScheduledEmailsTab({
                 <button
                   onClick={handleScheduleEmail}
                   disabled={
-                    loading || scheduleForm.selectedCustomerIds.length === 0
+                    loading ||
+                    (scheduleForm.locationFilter === "all" &&
+                      scheduleForm.buildingFilter === "all" &&
+                      scheduleForm.selectedCustomerIds.length === 0)
                   }
                   className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                 >
@@ -1393,7 +1779,11 @@ export default function ScheduledEmailsTab({
                   ) : (
                     <>
                       <span>📅</span> Schedule Email (
-                      {scheduleForm.selectedCustomerIds.length} customers
+                      {scheduleForm.buildingFilter !== "all"
+                        ? `🏢 ${scheduleForm.buildingFilter}`
+                        : scheduleForm.locationFilter !== "all"
+                          ? `${scheduleForm.locationFilter.toUpperCase()} filter`
+                          : `${scheduleForm.selectedCustomerIds.length} customers`}
                       {totalSelectedBills > 0 &&
                         `, ${totalSelectedBills} bills`}
                       )

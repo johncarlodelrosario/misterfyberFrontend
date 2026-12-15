@@ -1,14 +1,15 @@
-// app/admin/email/page.tsx - PROFESSIONAL ENTERPRISE DESIGN (Fully Mobile Responsive)
+// app/(dashboard)/admin/manual-email/page.tsx - COMPLETE FIXED VERSION
 
 "use client";
 
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import emailService, {
   Customer,
   EmailTemplate,
   EmailSentRecord,
   SenderType,
+  UnpaidBill,
 } from "@/services/emailService";
 import { getActiveBuildings, Building } from "@/services/building";
 import { getPlans, Plan } from "@/services/plan";
@@ -54,6 +55,40 @@ const SENDER_OPTIONS: {
   },
 ];
 
+const WILCONNECT_KEYWORDS = ["el pueblo", "vitalez", "newport"];
+
+function getMonthOptions(): { value: string; label: string }[] {
+  const options: { value: string; label: string }[] = [
+    { value: "all", label: "All Months" },
+  ];
+  const now = new Date();
+  const year = now.getFullYear();
+  const monthNames = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+  ];
+  for (let y = year; y >= year - 1; y--) {
+    for (let m = 11; m >= 0; m--) {
+      if (y === year && m > now.getMonth()) continue;
+      options.push({
+        value: `${y}-${String(m + 1).padStart(2, "0")}`,
+        label: `${monthNames[m]} ${y}`,
+      });
+    }
+  }
+  return options;
+}
+
 export default function ManualEmailPage() {
   const { user } = useAuth();
   const [activeTab, setActiveTab] = useState<
@@ -92,14 +127,25 @@ export default function ManualEmailPage() {
   // Bulk email state
   const [selectedCustomers, setSelectedCustomers] = useState<Customer[]>([]);
   const [bulkBillType, setBulkBillType] = useState<
-    "unpaid" | "latest" | "installation"
+    "unpaid" | "latest" | "installation" | "specific"
   >("unpaid");
+  const [bulkMonthFilter, setBulkMonthFilter] = useState<string>("all");
   const [showUnpaidOnly, setShowUnpaidOnly] = useState(false);
+  const [unpaidBillsByCustomer, setUnpaidBillsByCustomer] = useState<
+    Record<string, UnpaidBill[]>
+  >({});
+  const [selectedBillsByCustomer, setSelectedBillsByCustomer] = useState<
+    Record<string, string[]>
+  >({});
+  const [expandedBillCustomers, setExpandedBillCustomers] = useState<
+    Record<string, boolean>
+  >({});
+  const [loadingUnpaidBills, setLoadingUnpaidBills] = useState(false);
 
   // ==================== SENDER TYPE STATE ====================
   const [senderType, setSenderType] = useState<SenderType>("collection");
 
-  // Location state
+  // Location state (for Single tab & override)
   const [customerLocation, setCustomerLocation] = useState<string>("");
   const [collectionEmail, setCollectionEmail] = useState<string>("");
 
@@ -139,7 +185,15 @@ export default function ManualEmailPage() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [lastUpdated, setLastUpdated] = useState<string>("");
 
+  const monthOptions = useMemo(() => getMonthOptions(), []);
+
   // ==================== HELPER FUNCTIONS ====================
+  const isWilconnect = useCallback((buildingName?: string): boolean => {
+    if (!buildingName) return false;
+    const normalized = buildingName.toLowerCase().trim();
+    return WILCONNECT_KEYWORDS.some((k) => normalized.includes(k));
+  }, []);
+
   const getLocationFromBuildingName = useCallback(
     (buildingName?: string): string => {
       if (!buildingName) return "other";
@@ -152,7 +206,10 @@ export default function ManualEmailPage() {
   );
 
   const getCollectionEmailForLocation = useCallback(
-    (location: string): string => {
+    (location: string, buildingName?: string): string => {
+      if (isWilconnect(buildingName)) {
+        return "workselpueblo@fyberblizz.com";
+      }
       if (location === "breeze") {
         return (
           process.env.NEXT_PUBLIC_COLLECTION_EMAIL_BREEZE ||
@@ -169,12 +226,13 @@ export default function ManualEmailPage() {
         "admin@misterfyber.com"
       );
     },
-    [],
+    [isWilconnect],
   );
 
   const getLocationDisplay = useCallback((location: string): string => {
     if (location === "breeze") return "🌊 Breeze";
     if (location === "sil") return "🏢 SIL";
+    if (location === "wilconnect") return "🏢 Wilconnect";
     return "📍 Other";
   }, []);
 
@@ -183,16 +241,21 @@ export default function ManualEmailPage() {
       return "bg-blue-50 text-blue-700 border-blue-200";
     if (location === "sil")
       return "bg-indigo-50 text-indigo-700 border-indigo-200";
+    if (location === "wilconnect")
+      return "bg-emerald-50 text-emerald-700 border-emerald-200";
     return "bg-slate-100 text-slate-700 border-slate-200";
   }, []);
 
-  // ==================== UPDATE LOCATION ====================
+  // ==================== UPDATE LOCATION (Single Tab) ====================
   useEffect(() => {
     if (selectedCustomer) {
       const location = getLocationFromBuildingName(
         selectedCustomer.buildingName,
       );
-      const email = getCollectionEmailForLocation(location);
+      const email = getCollectionEmailForLocation(
+        location,
+        selectedCustomer.buildingName,
+      );
       setCustomerLocation(location);
       setCollectionEmail(email);
     } else {
@@ -259,28 +322,38 @@ export default function ManualEmailPage() {
     }
   }, []);
 
-  // ==================== LOAD FUNCTIONS ====================
+  // ==================== LOAD CUSTOMERS ====================
   const loadCustomers = useCallback(
     async (
       search?: string,
       location?: string,
       building?: string,
       plan?: string,
+      billingMonth?: string,
+      unpaidOnly?: boolean,
     ): Promise<Customer[]> => {
       if (!isMountedRef.current) return [];
 
       try {
         setError(null);
 
-        const data = await emailService.getCustomers({
+        const result = await emailService.getCustomers({
           search,
           forceRefresh: true,
           location,
           building,
           plan,
+          billingMonth:
+            billingMonth && billingMonth !== "all" ? billingMonth : undefined,
+          unpaidOnly: unpaidOnly || undefined,
         });
 
-        const processedData = (data || []).map((customer) => ({
+        // ✅ FIX: Safely unwrap { data, total, truncated } or fallback array
+        const customersArray = Array.isArray(result)
+          ? result
+          : result?.data || [];
+
+        const processedData = customersArray.map((customer) => ({
           ...customer,
           buildingName: customer.buildingName || "",
         }));
@@ -358,6 +431,36 @@ export default function ManualEmailPage() {
     [],
   );
 
+  // ==================== LOAD UNPAID BILLS FOR BULK ====================
+  const loadUnpaidBillsForBulk = useCallback(
+    async (appIds: string[], month: string) => {
+      if (appIds.length === 0) {
+        setUnpaidBillsByCustomer({});
+        return;
+      }
+      setLoadingUnpaidBills(true);
+      try {
+        const data = await emailService.getUnpaidBillsForCustomers({
+          applicationIds: appIds,
+          billingMonth: month !== "all" ? month : undefined,
+        });
+        if (isMountedRef.current) {
+          setUnpaidBillsByCustomer(data || {});
+        }
+      } catch (error) {
+        console.error("Failed to load unpaid bills for bulk:", error);
+        if (isMountedRef.current) {
+          setUnpaidBillsByCustomer({});
+        }
+      } finally {
+        if (isMountedRef.current) {
+          setLoadingUnpaidBills(false);
+        }
+      }
+    },
+    [],
+  );
+
   // ==================== FULL SYSTEM REFRESH ====================
   const refreshAllData = useCallback(
     async (options?: {
@@ -370,17 +473,18 @@ export default function ManualEmailPage() {
       try {
         setRefreshing(true);
 
-        const [freshCustomers, freshSentRecords, freshTemplates] =
-          await Promise.all([
-            loadCustomers(
-              searchTerm,
-              buildingFilter !== "all" ? buildingFilter : undefined,
-              buildingFilter !== "all" ? buildingFilter : undefined,
-              planFilter !== "all" ? planFilter : undefined,
-            ),
-            loadSentRecords(),
-            loadTemplates(),
-          ]);
+        const [freshCustomers] = await Promise.all([
+          loadCustomers(
+            searchTerm,
+            undefined,
+            buildingFilter !== "all" ? buildingFilter : undefined,
+            planFilter !== "all" ? planFilter : undefined,
+            bulkMonthFilter !== "all" ? bulkMonthFilter : undefined,
+            showUnpaidOnly,
+          ),
+          loadSentRecords(),
+          loadTemplates(),
+        ]);
 
         if (preserveSelectedCustomer && selectedCustomer) {
           const updatedCustomer = freshCustomers.find(
@@ -416,6 +520,8 @@ export default function ManualEmailPage() {
       searchTerm,
       buildingFilter,
       planFilter,
+      bulkMonthFilter,
+      showUnpaidOnly,
       selectedCustomer,
       selectedCustomers,
       loadCustomers,
@@ -456,7 +562,7 @@ export default function ManualEmailPage() {
     };
   }, [loadCustomers, loadTemplates, loadSentRecords, loadBuildings, loadPlans]);
 
-  // ✅ RELOAD CUSTOMERS WHEN BUILDING OR PLAN FILTER CHANGES
+  // ✅ RELOAD CUSTOMERS WHEN FILTERS CHANGE
   useEffect(() => {
     if (!initialLoadDone.current) return;
     if (!isMountedRef.current) return;
@@ -465,9 +571,11 @@ export default function ManualEmailPage() {
       try {
         await loadCustomers(
           searchTerm,
-          buildingFilter !== "all" ? buildingFilter : undefined,
+          undefined,
           buildingFilter !== "all" ? buildingFilter : undefined,
           planFilter !== "all" ? planFilter : undefined,
+          bulkMonthFilter !== "all" ? bulkMonthFilter : undefined,
+          showUnpaidOnly,
         );
       } catch (err) {
         console.error("Filter reload failed:", err);
@@ -476,23 +584,25 @@ export default function ManualEmailPage() {
 
     reload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [buildingFilter, planFilter]);
+  }, [buildingFilter, planFilter, bulkMonthFilter, showUnpaidOnly]);
 
-  // ==================== HANDLERS ====================
-  const handleCustomerSelect = async (customer: Customer | null) => {
-    setSelectedCustomer(customer);
-    if (customer) {
-      await loadCustomerBills(customer.applicationId);
-    } else {
-      setCustomerBills([]);
-      setSelectedBillIds([]);
-    }
-  };
+  // ✅ Load unpaid bills when in Bulk tab
+  useEffect(() => {
+    if (activeTab !== "bulk") return;
+    if (customers.length === 0) return;
+    const appIds = customers.map((c) => c.applicationId);
+    loadUnpaidBillsForBulk(appIds, bulkMonthFilter);
+  }, [activeTab, customers, bulkMonthFilter, loadUnpaidBillsForBulk]);
 
-  const handleTemplateSelect = (templateId: string) => {
-    setSelectedTemplateId(templateId);
-    const template = templates.find((t) => t.id === templateId);
-    if (template) {
+  // ==================== TEMPLATE APPLY (WORKS IN BOTH TABS) ====================
+  const handleTemplateSelect = useCallback(
+    (templateId: string) => {
+      setSelectedTemplateId(templateId);
+      if (!templateId) return;
+
+      const template = templates.find((t) => t.id === templateId);
+      if (!template) return;
+
       setSubject(template.subject || "");
 
       const templateMessage = template.message || "";
@@ -510,22 +620,109 @@ export default function ManualEmailPage() {
       }
 
       setIncludeBilling(template.includeBillingDefault || false);
+      toast.success(`Template "${template.name}" loaded`);
+    },
+    [templates],
+  );
+
+  // ==================== SELECT ALL / DESELECT ALL (BULK) ====================
+  const allVisibleSelected = useMemo(() => {
+    if (customers.length === 0) return false;
+    return customers.every((c) =>
+      selectedCustomers.some((s) => s.applicationId === c.applicationId),
+    );
+  }, [customers, selectedCustomers]);
+
+  const toggleSelectAll = useCallback(() => {
+    if (allVisibleSelected) {
+      setSelectedCustomers([]);
+      setSelectedBillsByCustomer({});
+    } else {
+      setSelectedCustomers(customers);
+    }
+  }, [allVisibleSelected, customers]);
+
+  const toggleCustomerSelection = useCallback(
+    (customer: Customer, checked: boolean) => {
+      setSelectedCustomers((prev) => {
+        const exists = prev.some(
+          (c) => c.applicationId === customer.applicationId,
+        );
+        if (checked && !exists) return [...prev, customer];
+        if (!checked && exists) {
+          return prev.filter((c) => c.applicationId !== customer.applicationId);
+        }
+        return prev;
+      });
+
+      if (!checked) {
+        setSelectedBillsByCustomer((prev) => {
+          const next = { ...prev };
+          delete next[customer.applicationId];
+          return next;
+        });
+      }
+    },
+    [],
+  );
+
+  const toggleSpecificBill = useCallback(
+    (applicationId: string, billId: string, checked: boolean) => {
+      setSelectedBillsByCustomer((prev) => {
+        const current = prev[applicationId] || [];
+        if (checked) {
+          if (current.includes(billId)) return prev;
+          return { ...prev, [applicationId]: [...current, billId] };
+        }
+        return {
+          ...prev,
+          [applicationId]: current.filter((id) => id !== billId),
+        };
+      });
+    },
+    [],
+  );
+
+  const toggleAllBillsForCustomer = useCallback(
+    (applicationId: string, checked: boolean) => {
+      const bills = unpaidBillsByCustomer[applicationId] || [];
+      if (checked) {
+        setSelectedBillsByCustomer((prev) => ({
+          ...prev,
+          [applicationId]: bills.map((b) => b._id),
+        }));
+      } else {
+        setSelectedBillsByCustomer((prev) => {
+          const next = { ...prev };
+          delete next[applicationId];
+          return next;
+        });
+      }
+    },
+    [unpaidBillsByCustomer],
+  );
+
+  // ==================== HANDLERS ====================
+  const handleCustomerSelect = async (customer: Customer | null) => {
+    setSelectedCustomer(customer);
+    if (customer) {
+      await loadCustomerBills(customer.applicationId);
+    } else {
+      setCustomerBills([]);
+      setSelectedBillIds([]);
     }
   };
 
   const toggleBillSelection = (billId: string) => {
-    setSelectedBillIds((prev) => {
-      if (prev.includes(billId)) {
-        return prev.filter((id) => id !== billId);
-      } else {
-        return [...prev, billId];
-      }
-    });
+    setSelectedBillIds((prev) =>
+      prev.includes(billId)
+        ? prev.filter((id) => id !== billId)
+        : [...prev, billId],
+    );
   };
 
   const selectAllBills = () => {
-    const allBillIds = customerBills.map((bill) => bill._id);
-    setSelectedBillIds(allBillIds);
+    setSelectedBillIds(customerBills.map((bill) => bill._id));
   };
 
   const deselectAllBills = () => {
@@ -561,7 +758,7 @@ export default function ManualEmailPage() {
     }
   };
 
-  // ✅ FULL SYSTEM REFRESH AFTER SEND
+  // ✅ SEND SINGLE
   const handleSendEmail = async () => {
     if (!selectedCustomer) {
       toast.error("Please select a customer");
@@ -580,7 +777,7 @@ export default function ManualEmailPage() {
 
     try {
       setLoading(true);
-      const result = await emailService.sendEmail({
+      await emailService.sendEmail({
         applicationId: selectedCustomer.applicationId,
         subject,
         message: richTextContent || message,
@@ -593,11 +790,8 @@ export default function ManualEmailPage() {
 
       const senderDisplay =
         SENDER_OPTIONS.find((s) => s.value === senderType)?.label || senderType;
-      const locationDisplay = customerLocation
-        ? customerLocation.toUpperCase()
-        : "Unknown";
       toast.success(
-        `✅ Email sent via ${senderDisplay} to ${selectedCustomer.firstName} ${selectedCustomer.lastName} (${locationDisplay})`,
+        `✅ Email sent via ${senderDisplay} to ${selectedCustomer.firstName} ${selectedCustomer.lastName}`,
       );
 
       await refreshAllData({ preserveSelectedCustomer: true });
@@ -608,8 +802,6 @@ export default function ManualEmailPage() {
       setIncludeBilling(false);
       setSelectedBillIds([]);
       setSelectedTemplateId("");
-
-      toast.success("✅ Data refreshed. Ready to send another email!");
     } catch (error: any) {
       console.error("Failed to send email:", error);
       toast.error(error.response?.data?.message || "Failed to send email");
@@ -618,7 +810,7 @@ export default function ManualEmailPage() {
     }
   };
 
-  // ✅ FULL SYSTEM REFRESH AFTER BULK SEND
+  // ✅ SEND BULK (WITH SPECIFIC BILLS / MONTH / TEMPLATE)
   const handleSendBulkEmails = async () => {
     if (selectedCustomers.length === 0) {
       toast.error("Please select at least one customer");
@@ -630,38 +822,61 @@ export default function ManualEmailPage() {
       return;
     }
 
+    const billIdsByCustomer: Record<string, string[]> = {};
+    if (includeBilling && bulkBillType === "specific") {
+      for (const [appId, ids] of Object.entries(selectedBillsByCustomer)) {
+        if (Array.isArray(ids) && ids.length > 0) {
+          billIdsByCustomer[appId] = ids;
+        }
+      }
+      if (Object.keys(billIdsByCustomer).length === 0) {
+        toast.error("Please select at least one specific bill");
+        return;
+      }
+    }
+
     try {
       setLoading(true);
-      const result = await emailService.sendBulkEmails({
+      const payload: any = {
         applicationIds: selectedCustomers.map((c) => c.applicationId),
         subject,
         message: richTextContent || message,
         richTextContent: richTextContent || message,
         includeBilling,
-        billType: bulkBillType,
+        billType: bulkBillType === "specific" ? "unpaid" : bulkBillType,
         sendCopyToAdmin,
         senderType,
+        useAdminSender: senderType === "admin",
         locationFilter: buildingFilter !== "all" ? buildingFilter : undefined,
         buildingFilter: buildingFilter !== "all" ? buildingFilter : undefined,
         planFilter: planFilter !== "all" ? planFilter : undefined,
-      });
+      };
+
+      if (bulkMonthFilter !== "all") {
+        payload.billingMonth = bulkMonthFilter;
+      }
+
+      if (bulkBillType === "specific") {
+        payload.billIdsByCustomer = billIdsByCustomer;
+      }
+
+      const result = await emailService.sendBulkEmails(payload);
 
       const senderDisplay =
         SENDER_OPTIONS.find((s) => s.value === senderType)?.label || senderType;
       toast.success(
-        `✅ Bulk emails sent via ${senderDisplay} - ${result.message}`,
+        `✅ Bulk emails sent via ${senderDisplay} - ${result.message || ""}`,
       );
 
       await refreshAllData({ preserveSelection: false });
 
       setSelectedCustomers([]);
+      setSelectedBillsByCustomer({});
       setSubject("");
       setMessage("");
       setRichTextContent("");
       setIncludeBilling(false);
       setSelectedTemplateId("");
-
-      toast.success("✅ Data refreshed. Ready to send more emails!");
     } catch (error: any) {
       console.error("Failed to send bulk emails:", error);
       toast.error(
@@ -672,7 +887,7 @@ export default function ManualEmailPage() {
     }
   };
 
-  // ==================== SAVE TEMPLATE (UPDATED) ====================
+  // ==================== TEMPLATE CRUD ====================
   const handleSaveTemplate = async () => {
     if (!newTemplate.name || !newTemplate.subject || !newTemplate.message) {
       toast.error("Please fill in all template fields");
@@ -796,7 +1011,6 @@ export default function ManualEmailPage() {
     }
   };
 
-  // ✅ MANUAL REFRESH
   const handleRefresh = async () => {
     try {
       await refreshAllData({ preserveSelectedCustomer: true });
@@ -807,65 +1021,69 @@ export default function ManualEmailPage() {
     }
   };
 
-  // ==================== FILTERS ====================
-  const filteredCustomers = customers.filter((c) => {
-    const matchesSearch =
-      (c.firstName?.toLowerCase() || "").includes(searchTerm.toLowerCase()) ||
-      (c.lastName?.toLowerCase() || "").includes(searchTerm.toLowerCase()) ||
-      (c.email?.toLowerCase() || "").includes(searchTerm.toLowerCase()) ||
-      (c.applicationId?.toLowerCase() || "").includes(searchTerm.toLowerCase());
+  // ==================== CLIENT-SIDE FILTERS ====================
+  const filteredCustomers = useMemo(() => {
+    return customers.filter((c) => {
+      const q = searchTerm.toLowerCase();
+      const matchesSearch =
+        (c.firstName?.toLowerCase() || "").includes(q) ||
+        (c.lastName?.toLowerCase() || "").includes(q) ||
+        (c.email?.toLowerCase() || "").includes(q) ||
+        (c.applicationId?.toLowerCase() || "").includes(q);
 
-    let matchesBuilding = true;
-    if (buildingFilter === "breeze") {
-      matchesBuilding = (c.buildingName || "").toLowerCase().includes("breeze");
-    } else if (buildingFilter === "sil") {
-      matchesBuilding =
-        (c.buildingName || "").toLowerCase().includes("sil") ||
-        (c.buildingName || "").toLowerCase().includes("silk");
-    } else if (buildingFilter === "other") {
-      matchesBuilding =
-        !(c.buildingName || "").toLowerCase().includes("breeze") &&
-        !(c.buildingName || "").toLowerCase().includes("sil") &&
-        !(c.buildingName || "").toLowerCase().includes("silk");
-    } else if (buildingFilter !== "all") {
-      const selectedBuilding = buildings.find(
-        (b) => b._id === buildingFilter || b.buildingName === buildingFilter,
-      );
-      if (selectedBuilding) {
+      let matchesBuilding = true;
+      if (buildingFilter === "breeze") {
+        matchesBuilding = (c.buildingName || "")
+          .toLowerCase()
+          .includes("breeze");
+      } else if (buildingFilter === "sil") {
         matchesBuilding =
-          (c.buildingName || "").toLowerCase() ===
-          (selectedBuilding.buildingName || "").toLowerCase();
-      }
-    }
-
-    let matchesPlan = true;
-    if (planFilter !== "all") {
-      const selectedPlan = plans.find((p) => p._id === planFilter);
-      if (selectedPlan) {
-        const cPlanId = (c.planId || "").toString().trim();
-        const cPlanName = (c.planName || "").toString().trim().toLowerCase();
-        const targetId = (selectedPlan._id || "").toString().trim();
-        const targetName = (selectedPlan.name || "")
-          .toString()
-          .trim()
-          .toLowerCase();
-
-        if (cPlanId && cPlanId === targetId) {
-          matchesPlan = true;
-        } else if (cPlanName && targetName && cPlanName === targetName) {
-          matchesPlan = true;
-        } else {
-          matchesPlan = false;
+          (c.buildingName || "").toLowerCase().includes("sil") ||
+          (c.buildingName || "").toLowerCase().includes("silk");
+      } else if (buildingFilter === "other") {
+        matchesBuilding =
+          !(c.buildingName || "").toLowerCase().includes("breeze") &&
+          !(c.buildingName || "").toLowerCase().includes("sil") &&
+          !(c.buildingName || "").toLowerCase().includes("silk");
+      } else if (buildingFilter !== "all") {
+        const selectedBuilding = buildings.find(
+          (b) => b._id === buildingFilter || b.buildingName === buildingFilter,
+        );
+        if (selectedBuilding) {
+          matchesBuilding =
+            (c.buildingName || "").toLowerCase() ===
+            (selectedBuilding.buildingName || "").toLowerCase();
         }
       }
-    }
 
-    return matchesSearch && matchesBuilding && matchesPlan;
-  });
+      let matchesPlan = true;
+      if (planFilter !== "all") {
+        const selectedPlan = plans.find((p) => p._id === planFilter);
+        if (selectedPlan) {
+          const cPlanId = (c.planId || "").toString().trim();
+          const cPlanName = (c.planName || "").toString().trim().toLowerCase();
+          const targetId = (selectedPlan._id || "").toString().trim();
+          const targetName = (selectedPlan.name || "")
+            .toString()
+            .trim()
+            .toLowerCase();
 
-  const filteredUnpaidCustomers = filteredCustomers.filter(
-    (c) => c.hasUnpaidBills === true,
+          // ✅ FIX: coerce to boolean so TypeScript sees a pure boolean result
+          matchesPlan =
+            Boolean(cPlanId && cPlanId === targetId) ||
+            Boolean(cPlanName && targetName && cPlanName === targetName);
+        }
+      }
+
+      return matchesSearch && matchesBuilding && matchesPlan;
+    });
+  }, [customers, searchTerm, buildingFilter, planFilter, buildings, plans]);
+
+  const filteredUnpaidCustomers = useMemo(
+    () => filteredCustomers.filter((c) => c.hasUnpaidBills === true),
+    [filteredCustomers],
   );
+
   const displayCustomers = showUnpaidOnly
     ? filteredUnpaidCustomers
     : filteredCustomers;
@@ -880,13 +1098,6 @@ export default function ManualEmailPage() {
       (c.buildingName || "").toLowerCase().includes("silk"),
   ).length;
 
-  const otherCount = customers.filter(
-    (c) =>
-      !(c.buildingName || "").toLowerCase().includes("breeze") &&
-      !(c.buildingName || "").toLowerCase().includes("sil") &&
-      !(c.buildingName || "").toLowerCase().includes("silk"),
-  ).length;
-
   const formatDate = (dateString: string) => {
     return new Date(dateString).toLocaleString("en-US", {
       year: "numeric",
@@ -897,89 +1108,134 @@ export default function ManualEmailPage() {
     });
   };
 
+  // ==================== AUTO-DETECT COLLECTION FOR BULK ====================
+  const bulkDetectedLocation = useMemo(() => {
+    if (buildingFilter !== "all") {
+      const b = buildings.find(
+        (x) => x._id === buildingFilter || x.buildingName === buildingFilter,
+      );
+      const bName = b?.buildingName || buildingFilter;
+      if (isWilconnect(bName))
+        return {
+          location: "wilconnect",
+          email: "workselpueblo@fyberblizz.com",
+        };
+      const loc = getLocationFromBuildingName(bName);
+      return {
+        location: loc,
+        email: getCollectionEmailForLocation(loc, bName),
+      };
+    }
+    if (selectedCustomers.length > 0) {
+      const first = selectedCustomers[0];
+      const loc = getLocationFromBuildingName(first.buildingName);
+      return {
+        location: loc,
+        email: getCollectionEmailForLocation(loc, first.buildingName),
+      };
+    }
+    return {
+      location: "other",
+      email:
+        process.env.NEXT_PUBLIC_COLLECTION_EMAIL_DEFAULT ||
+        "admin@misterfyber.com",
+    };
+  }, [
+    buildingFilter,
+    buildings,
+    selectedCustomers,
+    isWilconnect,
+    getLocationFromBuildingName,
+    getCollectionEmailForLocation,
+  ]);
+
   // ==================== SENDER SELECTOR COMPONENT ====================
-  const SenderSelector = () => (
-    <div className="mb-6">
-      <label className="block text-sm font-semibold text-slate-700 mb-3">
-        Send From (Choose Sender Email)
-      </label>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        {SENDER_OPTIONS.map((option) => {
-          const isSelected = senderType === option.value;
-          const isCollection = option.value === "collection";
-          const disabled = isCollection && !customerLocation;
+  const SenderSelector = ({ isBulk = false }: { isBulk?: boolean }) => {
+    const activeLocation = isBulk
+      ? bulkDetectedLocation.location
+      : customerLocation;
+    const activeCollectionEmail = isBulk
+      ? bulkDetectedLocation.email
+      : collectionEmail;
 
-          const colorClasses: Record<string, string> = {
-            emerald: isSelected
-              ? "border-emerald-500 bg-emerald-50 ring-1 ring-emerald-500"
-              : "border-slate-200 bg-white hover:border-emerald-300 hover:bg-emerald-50/50",
-            blue: isSelected
-              ? "border-blue-500 bg-blue-50 ring-1 ring-blue-500"
-              : "border-slate-200 bg-white hover:border-blue-300 hover:bg-blue-50/50",
-            indigo: isSelected
-              ? "border-indigo-500 bg-indigo-50 ring-1 ring-indigo-500"
-              : "border-slate-200 bg-white hover:border-indigo-300 hover:bg-indigo-50/50",
-            orange: isSelected
-              ? "border-orange-500 bg-orange-50 ring-1 ring-orange-500"
-              : "border-slate-200 bg-white hover:border-orange-300 hover:bg-orange-50/50",
-          };
+    return (
+      <div className="mb-6">
+        <label className="block text-sm font-semibold text-slate-700 mb-3">
+          Send From (Choose Sender Email)
+        </label>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {SENDER_OPTIONS.map((option) => {
+            const isSelected = senderType === option.value;
+            const isCollection = option.value === "collection";
 
-          const displayEmail = isCollection
-            ? customerLocation
-              ? collectionEmail
-              : "No location detected"
-            : option.email;
+            const colorClasses: Record<string, string> = {
+              emerald: isSelected
+                ? "border-emerald-500 bg-emerald-50 ring-1 ring-emerald-500"
+                : "border-slate-200 bg-white hover:border-emerald-300 hover:bg-emerald-50/50",
+              blue: isSelected
+                ? "border-blue-500 bg-blue-50 ring-1 ring-blue-500"
+                : "border-slate-200 bg-white hover:border-blue-300 hover:bg-blue-50/50",
+              indigo: isSelected
+                ? "border-indigo-500 bg-indigo-50 ring-1 ring-indigo-500"
+                : "border-slate-200 bg-white hover:border-indigo-300 hover:bg-indigo-50/50",
+              orange: isSelected
+                ? "border-orange-500 bg-orange-50 ring-1 ring-orange-500"
+                : "border-slate-200 bg-white hover:border-orange-300 hover:bg-orange-50/50",
+            };
 
-          return (
-            <button
-              key={option.value}
-              type="button"
-              onClick={() => !disabled && setSenderType(option.value)}
-              disabled={disabled}
-              className={`px-4 py-3 rounded-lg border text-left transition-all duration-200 ${
-                disabled
-                  ? "opacity-50 cursor-not-allowed bg-slate-50 border-slate-200"
-                  : colorClasses[option.color]
-              }`}
-            >
-              <span
-                className={`block text-sm font-semibold ${isSelected ? "text-slate-900" : "text-slate-700"}`}
+            const displayEmail = isCollection
+              ? activeCollectionEmail || "admin@misterfyber.com"
+              : option.email;
+
+            return (
+              <button
+                key={option.value}
+                type="button"
+                onClick={() => setSenderType(option.value)}
+                className={`px-4 py-3 rounded-lg border text-left transition-all duration-200 ${colorClasses[option.color]}`}
               >
-                {option.icon} {option.label}
-              </span>
-              <span className="text-xs text-slate-500 truncate block mt-0.5">
-                {displayEmail}
-              </span>
-            </button>
-          );
-        })}
+                <span
+                  className={`block text-sm font-semibold ${isSelected ? "text-slate-900" : "text-slate-700"}`}
+                >
+                  {option.icon} {option.label}
+                </span>
+                <span className="text-xs text-slate-500 truncate block mt-0.5">
+                  {displayEmail}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {senderType === "collection" && (
+          <p className="text-xs font-medium text-emerald-600 mt-2 flex items-center gap-1">
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+            Using location-specific email:{" "}
+            {activeCollectionEmail || "admin@misterfyber.com"} (
+            {getLocationDisplay(activeLocation)})
+          </p>
+        )}
+        {senderType === "workselpueblo" && (
+          <p className="text-xs font-medium text-indigo-600 mt-2 flex items-center gap-1">
+            <span className="w-1.5 h-1.5 rounded-full bg-indigo-500"></span>
+            Using workselpueblo@fyberblizz.com as sender
+          </p>
+        )}
+        {senderType === "fbsilkresidence" && (
+          <p className="text-xs font-medium text-orange-600 mt-2 flex items-center gap-1">
+            <span className="w-1.5 h-1.5 rounded-full bg-orange-500"></span>
+            Using fbsilkresidence@gmail.com as sender
+          </p>
+        )}
+        {senderType === "admin" && (
+          <p className="text-xs font-medium text-blue-600 mt-2 flex items-center gap-1">
+            <span className="w-1.5 h-1.5 rounded-full bg-blue-500"></span>
+            Using admin@misterfyber.com as sender
+          </p>
+        )}
       </div>
-      {senderType === "collection" && customerLocation && (
-        <p className="text-xs font-medium text-emerald-600 mt-2 flex items-center gap-1">
-          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-          Using location-specific email: {collectionEmail}
-        </p>
-      )}
-      {senderType === "workselpueblo" && (
-        <p className="text-xs font-medium text-indigo-600 mt-2 flex items-center gap-1">
-          <span className="w-1.5 h-1.5 rounded-full bg-indigo-500"></span>
-          Using workselpueblo@fyberblizz.com as sender
-        </p>
-      )}
-      {senderType === "fbsilkresidence" && (
-        <p className="text-xs font-medium text-orange-600 mt-2 flex items-center gap-1">
-          <span className="w-1.5 h-1.5 rounded-full bg-orange-500"></span>
-          Using fbsilkresidence@gmail.com as sender
-        </p>
-      )}
-      {senderType === "admin" && (
-        <p className="text-xs font-medium text-blue-600 mt-2 flex items-center gap-1">
-          <span className="w-1.5 h-1.5 rounded-full bg-blue-500"></span>
-          Using admin@misterfyber.com as sender
-        </p>
-      )}
-    </div>
-  );
+    );
+  };
 
   // ==================== RENDER ====================
   return (
@@ -996,22 +1252,7 @@ export default function ManualEmailPage() {
                 Manage, compose, and schedule custom emails for your customers.
               </p>
               <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-xs text-slate-400 mt-2">
-                <span className="flex items-center gap-1">
-                  <svg
-                    className="w-3.5 h-3.5"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth="2"
-                      d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
-                    ></path>
-                  </svg>
-                  Updated: {lastUpdated || "Never"}
-                </span>
+                <span>Updated: {lastUpdated || "Never"}</span>
                 <span className="hidden sm:inline">•</span>
                 <span>{customers.length} Customers</span>
                 <span className="hidden sm:inline">•</span>
@@ -1029,47 +1270,7 @@ export default function ManualEmailPage() {
                   : "bg-white text-slate-700 border border-slate-300 hover:bg-slate-50 hover:text-slate-900"
               }`}
             >
-              {loading || refreshing ? (
-                <>
-                  <svg
-                    className="animate-spin h-4 w-4 text-slate-400"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                  >
-                    <circle
-                      className="opacity-25"
-                      cx="12"
-                      cy="12"
-                      r="10"
-                      stroke="currentColor"
-                      strokeWidth="4"
-                    ></circle>
-                    <path
-                      className="opacity-75"
-                      fill="currentColor"
-                      d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                    ></path>
-                  </svg>
-                  Refreshing...
-                </>
-              ) : (
-                <>
-                  <svg
-                    className="w-4 h-4"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth="2"
-                      d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
-                    ></path>
-                  </svg>
-                  Refresh Data
-                </>
-              )}
+              {loading || refreshing ? "Refreshing..." : "Refresh Data"}
             </button>
           </div>
 
@@ -1110,7 +1311,7 @@ export default function ManualEmailPage() {
           </div>
         </div>
 
-        {/* Navigation Tabs (Scrollable for Mobile) */}
+        {/* Navigation Tabs */}
         <div className="bg-white border border-slate-200 rounded-t-xl px-2 pt-2 overflow-x-auto no-scrollbar">
           <nav className="flex space-x-1 min-w-max" aria-label="Tabs">
             {[
@@ -1151,7 +1352,7 @@ export default function ManualEmailPage() {
           className="bg-slate-50/50 pt-4 sm:pt-6"
           key={`content-${refreshKey}`}
         >
-          {/* Single Email Tab */}
+          {/* ==================== SINGLE EMAIL TAB ==================== */}
           {activeTab === "single" && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               {/* Left Column - Customer Selection */}
@@ -1166,7 +1367,6 @@ export default function ManualEmailPage() {
                 </div>
 
                 <div className="space-y-4 mb-4 shrink-0">
-                  {/* Filters */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-semibold text-slate-600 mb-1.5">
@@ -1175,18 +1375,14 @@ export default function ManualEmailPage() {
                       <select
                         value={buildingFilter}
                         onChange={(e) => setBuildingFilter(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white"
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 bg-white"
                       >
                         <option value="all">All Buildings</option>
-                        {buildings.length > 0 && (
-                          <optgroup label="Specific Buildings">
-                            {buildings.map((building) => (
-                              <option key={building._id} value={building._id}>
-                                {building.buildingName}
-                              </option>
-                            ))}
-                          </optgroup>
-                        )}
+                        {buildings.map((building) => (
+                          <option key={building._id} value={building._id}>
+                            {building.buildingName}
+                          </option>
+                        ))}
                       </select>
                     </div>
                     <div>
@@ -1196,7 +1392,7 @@ export default function ManualEmailPage() {
                       <select
                         value={planFilter}
                         onChange={(e) => setPlanFilter(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white"
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 bg-white"
                       >
                         <option value="all">All Plans</option>
                         {plans.map((plan) => (
@@ -1208,80 +1404,24 @@ export default function ManualEmailPage() {
                     </div>
                   </div>
 
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                      <svg
-                        className="h-4 w-4 text-slate-400"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth="2"
-                          d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
-                        ></path>
-                      </svg>
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="Search name, email, or ID..."
-                      className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                      value={searchTerm}
-                      onChange={(e) => setSearchTerm(e.target.value)}
-                    />
-                  </div>
+                  <input
+                    type="text"
+                    placeholder="Search name, email, or ID..."
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+                    value={searchTerm}
+                    onChange={(e) => setSearchTerm(e.target.value)}
+                  />
                 </div>
 
                 {/* Customer List */}
-                <div className="flex-1 overflow-y-auto lg:pr-2 space-y-2 custom-scrollbar max-h-[400px] lg:max-h-none">
+                <div className="flex-1 overflow-y-auto space-y-2 max-h-[400px] lg:max-h-none">
                   {loading && customers.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center py-10 text-slate-400">
-                      <svg
-                        className="animate-spin h-8 w-8 mb-2"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                      >
-                        <circle
-                          className="opacity-25"
-                          cx="12"
-                          cy="12"
-                          r="10"
-                          stroke="currentColor"
-                          strokeWidth="4"
-                        ></circle>
-                        <path
-                          className="opacity-75"
-                          fill="currentColor"
-                          d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                        ></path>
-                      </svg>
-                      <p className="text-sm">Loading customers...</p>
+                    <div className="py-10 text-center text-slate-400 text-sm">
+                      Loading customers...
                     </div>
                   ) : displayCustomers.length === 0 ? (
-                    <div className="text-center py-10">
-                      <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-slate-100 mb-3">
-                        <svg
-                          className="w-6 h-6 text-slate-400"
-                          fill="none"
-                          stroke="currentColor"
-                          viewBox="0 0 24 24"
-                        >
-                          <path
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            strokeWidth="2"
-                            d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"
-                          ></path>
-                        </svg>
-                      </div>
-                      <p className="text-slate-500 font-medium">
-                        No customers found
-                      </p>
-                      <p className="text-xs text-slate-400 mt-1">
-                        Try changing your filters.
-                      </p>
+                    <div className="py-10 text-center text-slate-500 text-sm">
+                      No customers found
                     </div>
                   ) : (
                     displayCustomers.map((customer) => {
@@ -1327,13 +1467,13 @@ export default function ManualEmailPage() {
                             <div className="flex flex-col items-end gap-1 shrink-0">
                               {location !== "other" && (
                                 <span
-                                  className={`px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide rounded-full border ${getLocationBadgeColor(location)}`}
+                                  className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded-full border ${getLocationBadgeColor(location)}`}
                                 >
                                   {location}
                                 </span>
                               )}
                               {customer.hasUnpaidBills && (
-                                <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide rounded-full bg-red-50 text-red-700 border border-red-100">
+                                <span className="px-2 py-0.5 text-[10px] font-bold uppercase rounded-full bg-red-50 text-red-700 border border-red-100">
                                   Unpaid
                                 </span>
                               )}
@@ -1347,26 +1487,13 @@ export default function ManualEmailPage() {
               </div>
 
               {/* Right Column - Compose Email */}
-              <div className="lg:col-span-7 bg-white rounded-xl shadow-sm border border-slate-200 p-4 sm:p-6 flex flex-col lg:h-[calc(100vh-250px)] lg:min-h-[600px] lg:overflow-y-auto custom-scrollbar">
+              <div className="lg:col-span-7 bg-white rounded-xl shadow-sm border border-slate-200 p-4 sm:p-6 flex flex-col lg:h-[calc(100vh-250px)] lg:min-h-[600px] lg:overflow-y-auto">
                 <h2 className="text-lg font-bold text-slate-900 mb-4 shrink-0">
                   Compose Email
                 </h2>
 
                 {!selectedCustomer ? (
                   <div className="flex-1 flex flex-col items-center justify-center text-slate-400 border-2 border-dashed border-slate-200 rounded-xl bg-slate-50/50 py-12">
-                    <svg
-                      className="w-12 h-12 mb-3 text-slate-300"
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeWidth="2"
-                        d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"
-                      ></path>
-                    </svg>
                     <p className="text-sm font-medium text-slate-500">
                       No customer selected
                     </p>
@@ -1403,7 +1530,7 @@ export default function ManualEmailPage() {
                           Load Template
                         </label>
                         <select
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white"
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 bg-white"
                           value={selectedTemplateId}
                           onChange={(e) => handleTemplateSelect(e.target.value)}
                         >
@@ -1417,24 +1544,21 @@ export default function ManualEmailPage() {
                       </div>
                     )}
 
-                    {/* Sender */}
-                    <SenderSelector />
+                    <SenderSelector isBulk={false} />
 
-                    {/* Subject */}
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                         Subject
                       </label>
                       <input
                         type="text"
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 placeholder-slate-400"
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500"
                         value={subject}
                         onChange={(e) => setSubject(e.target.value)}
                         placeholder="e.g., Important update regarding your account"
                       />
                     </div>
 
-                    {/* Message Body */}
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                         Message Body
@@ -1458,7 +1582,7 @@ export default function ManualEmailPage() {
                       <label className="flex items-center cursor-pointer">
                         <input
                           type="checkbox"
-                          className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
+                          className="w-4 h-4 text-blue-600 border-slate-300 rounded"
                           checked={includeBilling}
                           onChange={(e) => {
                             setIncludeBilling(e.target.checked);
@@ -1493,15 +1617,15 @@ export default function ManualEmailPage() {
                                   </button>
                                 </div>
                               </div>
-                              <div className="space-y-2 max-h-40 overflow-y-auto custom-scrollbar pr-1">
+                              <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
                                 {customerBills.map((bill) => (
                                   <label
                                     key={bill._id}
-                                    className={`flex items-center p-2 rounded border cursor-pointer transition-colors ${selectedBillIds.includes(bill._id) ? "border-blue-300 bg-blue-50" : "border-slate-200 bg-white hover:bg-slate-50"}`}
+                                    className={`flex items-center p-2 rounded border cursor-pointer ${selectedBillIds.includes(bill._id) ? "border-blue-300 bg-blue-50" : "border-slate-200 bg-white"}`}
                                   >
                                     <input
                                       type="checkbox"
-                                      className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
+                                      className="w-4 h-4 text-blue-600"
                                       checked={selectedBillIds.includes(
                                         bill._id,
                                       )}
@@ -1522,7 +1646,7 @@ export default function ManualEmailPage() {
                               </div>
                             </>
                           ) : (
-                            <p className="text-xs text-amber-600 bg-amber-50 p-2 rounded border border-amber-100">
+                            <p className="text-xs text-amber-600 bg-amber-50 p-2 rounded">
                               No bills found for this customer.
                             </p>
                           )}
@@ -1530,11 +1654,10 @@ export default function ManualEmailPage() {
                       )}
                     </div>
 
-                    {/* Admin Copy */}
                     <label className="flex items-center cursor-pointer">
                       <input
                         type="checkbox"
-                        className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
+                        className="w-4 h-4 text-blue-600"
                         checked={sendCopyToAdmin}
                         onChange={(e) => setSendCopyToAdmin(e.target.checked)}
                       />
@@ -1551,27 +1674,8 @@ export default function ManualEmailPage() {
                           !subject.trim() ||
                           !(message.trim() || richTextContent.trim())
                         }
-                        className="flex-1 px-4 py-2.5 border border-slate-300 text-slate-700 rounded-lg font-semibold text-sm hover:bg-slate-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                        className="flex-1 px-4 py-2.5 border border-slate-300 text-slate-700 rounded-lg font-semibold text-sm hover:bg-slate-50 disabled:opacity-50"
                       >
-                        <svg
-                          className="w-4 h-4"
-                          fill="none"
-                          stroke="currentColor"
-                          viewBox="0 0 24 24"
-                        >
-                          <path
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            strokeWidth="2"
-                            d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
-                          ></path>
-                          <path
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            strokeWidth="2"
-                            d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"
-                          ></path>
-                        </svg>
                         Preview
                       </button>
                       <button
@@ -1582,46 +1686,9 @@ export default function ManualEmailPage() {
                           !(message.trim() || richTextContent.trim()) ||
                           (includeBilling && selectedBillIds.length === 0)
                         }
-                        className="flex-1 px-4 py-2.5 bg-blue-600 text-white rounded-lg font-semibold text-sm hover:bg-blue-700 shadow-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                        className="flex-1 px-4 py-2.5 bg-blue-600 text-white rounded-lg font-semibold text-sm hover:bg-blue-700 disabled:opacity-50"
                       >
-                        {loading ? (
-                          <svg
-                            className="animate-spin h-4 w-4 text-white"
-                            fill="none"
-                            viewBox="0 0 24 24"
-                          >
-                            <circle
-                              className="opacity-25"
-                              cx="12"
-                              cy="12"
-                              r="10"
-                              stroke="currentColor"
-                              strokeWidth="4"
-                            ></circle>
-                            <path
-                              className="opacity-75"
-                              fill="currentColor"
-                              d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                            ></path>
-                          </svg>
-                        ) : (
-                          <>
-                            <svg
-                              className="w-4 h-4"
-                              fill="none"
-                              stroke="currentColor"
-                              viewBox="0 0 24 24"
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                strokeWidth="2"
-                                d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"
-                              ></path>
-                            </svg>
-                            Send Email
-                          </>
-                        )}
+                        {loading ? "Sending..." : "Send Email"}
                       </button>
                     </div>
                   </div>
@@ -1630,7 +1697,7 @@ export default function ManualEmailPage() {
             </div>
           )}
 
-          {/* Bulk Email Tab */}
+          {/* ==================== BULK EMAIL TAB ==================== */}
           {activeTab === "bulk" && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               {/* Left Column - Customer Selection */}
@@ -1644,38 +1711,34 @@ export default function ManualEmailPage() {
                   </span>
                 </div>
 
-                <div className="space-y-4 mb-4 shrink-0">
-                  {/* Filters */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-3 mb-4 shrink-0">
+                  {/* Filters: Building, Plan, Month */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <div>
-                      <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                      <label className="block text-[10px] font-semibold text-slate-600 mb-1">
                         Building
                       </label>
                       <select
                         value={buildingFilter}
                         onChange={(e) => setBuildingFilter(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white"
+                        className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                       >
                         <option value="all">All Buildings</option>
-                        {buildings.length > 0 && (
-                          <optgroup label="Specific Buildings">
-                            {buildings.map((building) => (
-                              <option key={building._id} value={building._id}>
-                                {building.buildingName}
-                              </option>
-                            ))}
-                          </optgroup>
-                        )}
+                        {buildings.map((building) => (
+                          <option key={building._id} value={building._id}>
+                            {building.buildingName}
+                          </option>
+                        ))}
                       </select>
                     </div>
                     <div>
-                      <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                      <label className="block text-[10px] font-semibold text-slate-600 mb-1">
                         Plan
                       </label>
                       <select
                         value={planFilter}
                         onChange={(e) => setPlanFilter(e.target.value)}
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white"
+                        className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                       >
                         <option value="all">All Plans</option>
                         {plans.map((plan) => (
@@ -1685,134 +1748,186 @@ export default function ManualEmailPage() {
                         ))}
                       </select>
                     </div>
-                  </div>
-
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                      <svg
-                        className="h-4 w-4 text-slate-400"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                        Billing Month
+                      </label>
+                      <select
+                        value={bulkMonthFilter}
+                        onChange={(e) => setBulkMonthFilter(e.target.value)}
+                        className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
                       >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth="2"
-                          d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
-                        ></path>
-                      </svg>
+                        {monthOptions.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
                     </div>
-                    <input
-                      type="text"
-                      placeholder="Search customers..."
-                      className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-                      value={searchTerm}
-                      onChange={(e) => setSearchTerm(e.target.value)}
-                    />
                   </div>
 
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
-                      checked={showUnpaidOnly}
-                      onChange={(e) => setShowUnpaidOnly(e.target.checked)}
-                    />
-                    <span className="text-sm text-slate-700">
-                      Show unpaid only
-                    </span>
-                  </label>
+                  <input
+                    type="text"
+                    placeholder="Search customers..."
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    value={searchTerm}
+                    onChange={(e) => setSearchTerm(e.target.value)}
+                  />
+
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="w-4 h-4 text-blue-600"
+                        checked={showUnpaidOnly}
+                        onChange={(e) => setShowUnpaidOnly(e.target.checked)}
+                      />
+                      <span className="text-xs text-slate-700">
+                        Show unpaid only
+                      </span>
+                    </label>
+
+                    <button
+                      onClick={toggleSelectAll}
+                      className="px-2.5 py-1 text-xs bg-blue-600 text-white rounded-md hover:bg-blue-700 font-semibold"
+                    >
+                      {allVisibleSelected ? "Deselect All" : "Select All"}
+                    </button>
+                  </div>
                 </div>
 
-                {/* Customer List */}
-                <div className="flex-1 overflow-y-auto lg:pr-2 space-y-2 custom-scrollbar border-t border-slate-100 pt-4 max-h-[400px] lg:max-h-none">
+                {/* Customer List with per-customer bills */}
+                <div className="flex-1 overflow-y-auto space-y-2 border-t border-slate-100 pt-3 max-h-[400px] lg:max-h-none">
                   {loading && customers.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center py-10 text-slate-400">
-                      <svg
-                        className="animate-spin h-8 w-8 mb-2"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                      >
-                        <circle
-                          className="opacity-25"
-                          cx="12"
-                          cy="12"
-                          r="10"
-                          stroke="currentColor"
-                          strokeWidth="4"
-                        ></circle>
-                        <path
-                          className="opacity-75"
-                          fill="currentColor"
-                          d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                        ></path>
-                      </svg>
-                      <p className="text-sm">Loading...</p>
+                    <div className="py-10 text-center text-slate-400 text-sm">
+                      Loading...
                     </div>
                   ) : displayCustomers.length === 0 ? (
-                    <div className="text-center py-10">
-                      <p className="text-slate-500 font-medium">
-                        No customers found
-                      </p>
+                    <div className="py-10 text-center text-slate-500 text-sm">
+                      No customers found
                     </div>
                   ) : (
                     displayCustomers.map((customer) => {
                       const isSelected = selectedCustomers.some(
                         (c) => c.applicationId === customer.applicationId,
                       );
+                      const bills =
+                        unpaidBillsByCustomer[customer.applicationId] || [];
+                      const selectedBills =
+                        selectedBillsByCustomer[customer.applicationId] || [];
+                      const isExpanded =
+                        expandedBillCustomers[customer.applicationId];
+
                       return (
-                        <label
+                        <div
                           key={customer._id || customer.applicationId}
-                          className={`flex items-start p-3 rounded-lg border cursor-pointer transition-all ${
+                          className={`rounded-lg border transition-all ${
                             isSelected
-                              ? "border-blue-500 bg-blue-50 shadow-sm ring-1 ring-blue-500"
-                              : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50"
+                              ? "border-blue-500 bg-blue-50 ring-1 ring-blue-500"
+                              : "border-slate-200 bg-white"
                           }`}
                         >
-                          <input
-                            type="checkbox"
-                            className="w-4 h-4 mt-0.5 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
-                            checked={isSelected}
-                            onChange={() => {
-                              if (isSelected) {
-                                setSelectedCustomers((prev) =>
-                                  prev.filter(
-                                    (c) =>
-                                      c.applicationId !==
-                                      customer.applicationId,
-                                  ),
-                                );
-                              } else {
-                                setSelectedCustomers((prev) => [
-                                  ...prev,
+                          <label className="flex items-start p-3 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              className="w-4 h-4 mt-0.5 text-blue-600"
+                              checked={isSelected}
+                              onChange={(e) =>
+                                toggleCustomerSelection(
                                   customer,
-                                ]);
+                                  e.target.checked,
+                                )
                               }
-                            }}
-                          />
-                          <div className="ml-3 flex-1 min-w-0">
-                            <p className="text-sm font-semibold text-slate-900 truncate">
-                              {customer.firstName || ""}{" "}
-                              {customer.lastName || ""}
-                            </p>
-                            <p className="text-xs text-slate-500 truncate">
-                              {customer.email || "No email"}
-                            </p>
-                            <div className="flex flex-wrap items-center gap-2 mt-1">
-                              {customer.hasUnpaidBills && (
-                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-700 uppercase">
-                                  Unpaid
-                                </span>
-                              )}
-                              {customer.planName && (
-                                <span className="text-[10px] text-slate-500 truncate">
-                                  Plan: {customer.planName}
-                                </span>
-                              )}
+                            />
+                            <div className="ml-3 flex-1 min-w-0">
+                              <p className="text-sm font-semibold text-slate-900 truncate">
+                                {customer.firstName || ""}{" "}
+                                {customer.lastName || ""}
+                              </p>
+                              <p className="text-xs text-slate-500 truncate">
+                                {customer.email || "No email"}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-2 mt-1">
+                                {customer.hasUnpaidBills && (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-700 uppercase">
+                                    Unpaid ({bills.length || "1"})
+                                  </span>
+                                )}
+                                {customer.planName && (
+                                  <span className="text-[10px] text-slate-500">
+                                    Plan: {customer.planName}
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        </label>
+
+                            {isSelected && bills.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  setExpandedBillCustomers((prev) => ({
+                                    ...prev,
+                                    [customer.applicationId]:
+                                      !prev[customer.applicationId],
+                                  }));
+                                }}
+                                className="text-[10px] text-blue-600 font-semibold underline ml-2"
+                              >
+                                {isExpanded ? "Hide Bills" : "Select Bills"}
+                              </button>
+                            )}
+                          </label>
+
+                          {isSelected && isExpanded && bills.length > 0 && (
+                            <div className="px-3 pb-3 pl-9">
+                              <div className="bg-white border border-slate-200 rounded p-2">
+                                <div className="flex justify-between items-center mb-1">
+                                  <span className="text-[10px] font-bold text-slate-600 uppercase">
+                                    Unpaid Bills ({bills.length})
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      toggleAllBillsForCustomer(
+                                        customer.applicationId,
+                                        selectedBills.length !== bills.length,
+                                      )
+                                    }
+                                    className="text-[10px] text-blue-600 underline"
+                                  >
+                                    {selectedBills.length === bills.length
+                                      ? "Clear"
+                                      : "Select All"}
+                                  </button>
+                                </div>
+                                {bills.map((bill) => (
+                                  <label
+                                    key={bill._id}
+                                    className="flex items-center gap-2 text-[11px] py-0.5 cursor-pointer"
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      className="w-3.5 h-3.5 text-blue-600"
+                                      checked={selectedBills.includes(bill._id)}
+                                      onChange={(e) =>
+                                        toggleSpecificBill(
+                                          customer.applicationId,
+                                          bill._id,
+                                          e.target.checked,
+                                        )
+                                      }
+                                    />
+                                    <span className="flex-1 truncate">
+                                      {bill.invoiceNumber} - ₱
+                                      {(bill.total || 0).toLocaleString()}
+                                    </span>
+                                  </label>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       );
                     })
                   )}
@@ -1820,31 +1935,59 @@ export default function ManualEmailPage() {
               </div>
 
               {/* Right Column - Compose Bulk Email */}
-              <div className="lg:col-span-7 bg-white rounded-xl shadow-sm border border-slate-200 p-4 sm:p-6 flex flex-col lg:h-[calc(100vh-250px)] lg:min-h-[600px] lg:overflow-y-auto custom-scrollbar">
+              <div className="lg:col-span-7 bg-white rounded-xl shadow-sm border border-slate-200 p-4 sm:p-6 flex flex-col lg:h-[calc(100vh-250px)] lg:min-h-[600px] lg:overflow-y-auto">
                 <h2 className="text-lg font-bold text-slate-900 mb-4 shrink-0">
                   Compose Bulk Email
                 </h2>
 
                 <div className="space-y-5 flex-1">
                   {/* Summary Banner */}
-                  <div className="bg-blue-50 border border-blue-200 rounded-lg p-4 flex items-center justify-between">
-                    <div>
-                      <p className="text-sm font-semibold text-blue-900">
-                        Sending to {selectedCustomers.length} customer(s)
-                      </p>
-                      <p className="text-xs text-blue-700 mt-0.5">
-                        {buildingFilter !== "all" &&
-                          `Building: ${buildings.find((b) => b._id === buildingFilter)?.buildingName || buildingFilter}`}
-                        {buildingFilter !== "all" &&
-                          planFilter !== "all" &&
-                          " • "}
-                        {planFilter !== "all" &&
-                          `Plan: ${plans.find((p) => p._id === planFilter)?.name || planFilter}`}
-                      </p>
-                    </div>
+                  <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
+                    <p className="text-sm font-semibold text-blue-900">
+                      Sending to {selectedCustomers.length} customer(s)
+                    </p>
+                    <p className="text-xs text-blue-700 mt-0.5">
+                      {buildingFilter !== "all" &&
+                        `Building: ${
+                          buildings.find((b) => b._id === buildingFilter)
+                            ?.buildingName || buildingFilter
+                        }`}
+                      {buildingFilter !== "all" &&
+                        planFilter !== "all" &&
+                        " • "}
+                      {planFilter !== "all" &&
+                        `Plan: ${
+                          plans.find((p) => p._id === planFilter)?.name ||
+                          planFilter
+                        }`}
+                      {bulkMonthFilter !== "all" &&
+                        ` • Month: ${monthOptions.find((m) => m.value === bulkMonthFilter)?.label || bulkMonthFilter}`}
+                    </p>
                   </div>
 
-                  <SenderSelector />
+                  {/* ✅ TEMPLATE SELECTOR IN BULK */}
+                  {templates.length > 0 && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Load Template
+                      </label>
+                      <select
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                        value={selectedTemplateId}
+                        onChange={(e) => handleTemplateSelect(e.target.value)}
+                      >
+                        <option value="">— Start from scratch —</option>
+                        {templates.map((template) => (
+                          <option key={template.id} value={template.id}>
+                            {template.name} ({template.category})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {/* ✅ SENDER SELECTOR WITH WORKING LOCATION DETECTION */}
+                  <SenderSelector isBulk={true} />
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -1852,7 +1995,7 @@ export default function ManualEmailPage() {
                     </label>
                     <input
                       type="text"
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 placeholder-slate-400"
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                       value={subject}
                       onChange={(e) => setSubject(e.target.value)}
                       placeholder="e.g., System Maintenance Notice"
@@ -1877,27 +2020,56 @@ export default function ManualEmailPage() {
                     />
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Billing Options
+                  {/* Billing Options */}
+                  <div className="space-y-2">
+                    <label className="flex items-center cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="w-4 h-4 text-blue-600"
+                        checked={includeBilling}
+                        onChange={(e) => setIncludeBilling(e.target.checked)}
+                      />
+                      <span className="ml-2 text-sm text-slate-800">
+                        Include Billing Information
+                      </span>
                     </label>
-                    <select
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white"
-                      value={bulkBillType}
-                      onChange={(e) => setBulkBillType(e.target.value as any)}
-                    >
-                      <option value="unpaid">Attach Unpaid Bills Only</option>
-                      <option value="latest">Attach Latest Bill Only</option>
-                      <option value="installation">
-                        Attach Installation Bill Only
-                      </option>
-                    </select>
+
+                    {includeBilling && (
+                      <div className="ml-6">
+                        <select
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                          value={bulkBillType}
+                          onChange={(e) =>
+                            setBulkBillType(e.target.value as any)
+                          }
+                        >
+                          <option value="unpaid">
+                            Attach All Unpaid Bills
+                          </option>
+                          <option value="latest">
+                            Attach Latest Bill Only
+                          </option>
+                          <option value="installation">
+                            Attach Installation Bill Only
+                          </option>
+                          <option value="specific">
+                            Specific Bills Selected per Customer
+                          </option>
+                        </select>
+                        {bulkBillType === "specific" && (
+                          <p className="text-[11px] text-slate-500 mt-1">
+                            Click &quot;Select Bills&quot; beside a selected
+                            customer on the left to choose their unpaid bills.
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <label className="flex items-center cursor-pointer">
                     <input
                       type="checkbox"
-                      className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
+                      className="w-4 h-4 text-blue-600"
                       checked={sendCopyToAdmin}
                       onChange={(e) => setSendCopyToAdmin(e.target.checked)}
                     />
@@ -1916,118 +2088,49 @@ export default function ManualEmailPage() {
                       !subject.trim() ||
                       !(message.trim() || richTextContent.trim())
                     }
-                    className="w-full px-4 py-2.5 bg-blue-600 text-white rounded-lg font-semibold text-sm hover:bg-blue-700 shadow-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                    className="w-full px-4 py-2.5 bg-blue-600 text-white rounded-lg font-semibold text-sm hover:bg-blue-700 disabled:opacity-50"
                   >
-                    {loading ? (
-                      <svg
-                        className="animate-spin h-4 w-4 text-white"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                      >
-                        <circle
-                          className="opacity-25"
-                          cx="12"
-                          cy="12"
-                          r="10"
-                          stroke="currentColor"
-                          strokeWidth="4"
-                        ></circle>
-                        <path
-                          className="opacity-75"
-                          fill="currentColor"
-                          d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                        ></path>
-                      </svg>
-                    ) : (
-                      <>
-                        <svg
-                          className="w-4 h-4"
-                          fill="none"
-                          stroke="currentColor"
-                          viewBox="0 0 24 24"
-                        >
-                          <path
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            strokeWidth="2"
-                            d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"
-                          ></path>
-                        </svg>
-                        Send Bulk Emails ({selectedCustomers.length})
-                      </>
-                    )}
+                    {loading
+                      ? "Sending..."
+                      : `Send Bulk Emails (${selectedCustomers.length})`}
                   </button>
                 </div>
               </div>
             </div>
           )}
 
-          {/* TEMPLATES TAB */}
+          {/* ==================== TEMPLATES TAB ==================== */}
           {activeTab === "templates" && (
             <div className="space-y-6">
-              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+              <div className="flex justify-between items-center">
                 <h2 className="text-lg font-bold text-slate-900">
                   Saved Templates
                 </h2>
                 <button
                   onClick={() => setShowTemplateDialog(true)}
-                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg font-semibold text-sm hover:bg-blue-700 shadow-sm transition-colors"
+                  className="px-4 py-2 bg-blue-600 text-white rounded-lg font-semibold text-sm hover:bg-blue-700"
                 >
-                  <svg
-                    className="w-4 h-4"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth="2"
-                      d="M12 4v16m8-8H4"
-                    ></path>
-                  </svg>
-                  New Template
+                  + New Template
                 </button>
               </div>
 
               {templates.length === 0 ? (
-                <div className="bg-white border border-slate-200 rounded-xl p-8 sm:p-12 text-center shadow-sm">
-                  <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-slate-100 mb-4">
-                    <svg
-                      className="w-8 h-8 text-slate-400"
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeWidth="2"
-                        d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-                      ></path>
-                    </svg>
-                  </div>
-                  <h3 className="text-base font-semibold text-slate-900">
-                    No templates yet
-                  </h3>
-                  <p className="text-sm text-slate-500 mt-1 max-w-sm mx-auto">
-                    Create reusable email templates to speed up your workflow
-                    and maintain consistency.
-                  </p>
+                <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
+                  <p className="text-slate-500 font-medium">No templates yet</p>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
                   {templates.map((template) => (
                     <div
                       key={template.id}
-                      className="bg-white rounded-xl shadow-sm border border-slate-200 flex flex-col hover:shadow-md transition-shadow"
+                      className="bg-white rounded-xl shadow-sm border border-slate-200 flex flex-col"
                     >
                       <div className="p-5 flex-1">
                         <div className="flex justify-between items-start mb-2">
                           <h3 className="font-bold text-slate-900 truncate pr-2">
                             {template.name || "Untitled"}
                           </h3>
-                          <span className="text-[10px] font-bold uppercase tracking-wider bg-slate-100 text-slate-600 px-2 py-1 rounded-md shrink-0">
+                          <span className="text-[10px] font-bold uppercase bg-slate-100 text-slate-600 px-2 py-1 rounded">
                             {template.category || "General"}
                           </span>
                         </div>
@@ -2042,75 +2145,27 @@ export default function ManualEmailPage() {
                         />
                       </div>
                       <div className="px-5 py-3 border-t border-slate-100 bg-slate-50/50 flex justify-between items-center rounded-b-xl">
+                        <button
+                          onClick={() => {
+                            handleTemplateSelect(template.id);
+                            setActiveTab("single");
+                          }}
+                          className="text-xs font-semibold text-blue-600 hover:text-blue-800"
+                        >
+                          Use Template
+                        </button>
                         <div className="flex gap-2">
                           <button
-                            onClick={() => {
-                              const templateMessage = template.message || "";
-                              const hasHtml = /<[a-z][\s\S]*>/i.test(
-                                templateMessage,
-                              );
-                              setSubject(template.subject || "");
-                              if (hasHtml) {
-                                setRichTextContent(templateMessage);
-                                const tempDiv = document.createElement("div");
-                                tempDiv.innerHTML = templateMessage;
-                                setMessage(tempDiv.textContent || "");
-                              } else {
-                                const htmlContent = templateMessage.replace(
-                                  /\n/g,
-                                  "<br>",
-                                );
-                                setRichTextContent(htmlContent);
-                                setMessage(templateMessage);
-                              }
-                              setIncludeBilling(
-                                template.includeBillingDefault || false,
-                              );
-                              setActiveTab("single");
-                            }}
-                            className="text-xs font-semibold text-blue-600 hover:text-blue-800"
-                          >
-                            Use Template
-                          </button>
-                        </div>
-                        <div className="flex gap-1">
-                          <button
                             onClick={() => handleEditTemplate(template)}
-                            className="p-1.5 text-slate-400 hover:text-blue-600 rounded transition-colors"
-                            title="Edit"
+                            className="text-xs text-slate-500 hover:text-blue-600"
                           >
-                            <svg
-                              className="w-4 h-4"
-                              fill="none"
-                              stroke="currentColor"
-                              viewBox="0 0 24 24"
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                strokeWidth="2"
-                                d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"
-                              ></path>
-                            </svg>
+                            Edit
                           </button>
                           <button
                             onClick={() => handleDeleteTemplate(template.id)}
-                            className="p-1.5 text-slate-400 hover:text-red-600 rounded transition-colors"
-                            title="Delete"
+                            className="text-xs text-slate-500 hover:text-red-600"
                           >
-                            <svg
-                              className="w-4 h-4"
-                              fill="none"
-                              stroke="currentColor"
-                              viewBox="0 0 24 24"
-                            >
-                              <path
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                strokeWidth="2"
-                                d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
-                              ></path>
-                            </svg>
+                            Delete
                           </button>
                         </div>
                       </div>
@@ -2121,10 +2176,10 @@ export default function ManualEmailPage() {
             </div>
           )}
 
-          {/* Sent Records Tab */}
+          {/* ==================== SENT RECORDS TAB ==================== */}
           {activeTab === "sent" && (
             <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-              <div className="p-4 sm:p-6 border-b border-slate-200 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+              <div className="p-4 border-b border-slate-200 flex justify-between items-center">
                 <h2 className="text-lg font-bold text-slate-900">
                   Sent Records
                 </h2>
@@ -2134,37 +2189,20 @@ export default function ManualEmailPage() {
               </div>
 
               {sentRecords.length === 0 ? (
-                <div className="p-12 text-center">
-                  <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-slate-100 mb-3">
-                    <svg
-                      className="w-6 h-6 text-slate-400"
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeWidth="2"
-                        d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"
-                      ></path>
-                    </svg>
-                  </div>
-                  <p className="text-slate-500 font-medium">No records found</p>
+                <div className="p-12 text-center text-slate-500">
+                  No records found
                 </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-sm text-left min-w-[700px]">
-                    <thead className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200 uppercase text-[11px] tracking-wider">
+                    <thead className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200 uppercase text-[11px]">
                       <tr>
-                        <th className="px-4 sm:px-6 py-4">Date Sent</th>
-                        <th className="px-4 sm:px-6 py-4">Customer</th>
-                        <th className="px-4 sm:px-6 py-4">Subject</th>
-                        <th className="px-4 sm:px-6 py-4">Sender</th>
-                        <th className="px-4 sm:px-6 py-4">Status</th>
-                        <th className="px-4 sm:px-6 py-4 text-right">
-                          Actions
-                        </th>
+                        <th className="px-4 py-3">Date Sent</th>
+                        <th className="px-4 py-3">Customer</th>
+                        <th className="px-4 py-3">Subject</th>
+                        <th className="px-4 py-3">Sender</th>
+                        <th className="px-4 py-3">Status</th>
+                        <th className="px-4 py-3 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -2173,14 +2211,11 @@ export default function ManualEmailPage() {
                           (s) => s.value === record.senderType,
                         );
                         return (
-                          <tr
-                            key={record.id}
-                            className="hover:bg-slate-50/80 transition-colors"
-                          >
-                            <td className="px-4 sm:px-6 py-4 whitespace-nowrap text-slate-500 text-xs sm:text-sm">
+                          <tr key={record.id} className="hover:bg-slate-50">
+                            <td className="px-4 py-3 text-slate-500 text-xs whitespace-nowrap">
                               {formatDate(record.sentAt)}
                             </td>
-                            <td className="px-4 sm:px-6 py-4">
+                            <td className="px-4 py-3">
                               <p className="font-semibold text-slate-900 text-sm">
                                 {record.customerName}
                               </p>
@@ -2188,54 +2223,41 @@ export default function ManualEmailPage() {
                                 {record.customerEmail}
                               </p>
                             </td>
-                            <td className="px-4 sm:px-6 py-4 text-slate-700 max-w-[150px] sm:max-w-[200px] truncate text-sm">
+                            <td className="px-4 py-3 text-slate-700 max-w-[200px] truncate">
                               {record.subject}
                             </td>
-                            <td className="px-4 sm:px-6 py-4">
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-100 text-slate-700 text-[10px] sm:text-xs font-medium border border-slate-200 whitespace-nowrap">
+                            <td className="px-4 py-3">
+                              <span className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-100 text-slate-700 text-xs">
                                 {senderOption?.icon || "📍"}{" "}
-                                {senderOption?.label || "Unknown"}
+                                {senderOption?.label || record.senderType}
                               </span>
                             </td>
-                            <td className="px-4 sm:px-6 py-4">
+                            <td className="px-4 py-3">
                               <span
-                                className={`inline-flex items-center px-2 py-1 rounded-full text-[10px] font-bold uppercase tracking-wide ${
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
                                   record.status === "sent"
-                                    ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                                    ? "bg-emerald-50 text-emerald-700"
                                     : record.status === "failed"
-                                      ? "bg-red-50 text-red-700 border border-red-200"
-                                      : "bg-amber-50 text-amber-700 border border-amber-200"
+                                      ? "bg-red-50 text-red-700"
+                                      : "bg-amber-50 text-amber-700"
                                 }`}
                               >
                                 {record.status}
                               </span>
                               {record.isBulk && (
-                                <span className="ml-2 inline-flex items-center px-2 py-1 rounded-full text-[10px] font-bold uppercase bg-purple-50 text-purple-700 border border-purple-200">
+                                <span className="ml-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-purple-50 text-purple-700">
                                   Bulk
                                 </span>
                               )}
                             </td>
-                            <td className="px-4 sm:px-6 py-4 text-right">
+                            <td className="px-4 py-3 text-right">
                               <button
                                 onClick={() =>
                                   handleDeleteSentRecord(record.id)
                                 }
-                                className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
-                                title="Delete"
+                                className="text-xs text-red-600 hover:underline"
                               >
-                                <svg
-                                  className="w-4 h-4"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  viewBox="0 0 24 24"
-                                >
-                                  <path
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                    strokeWidth="2"
-                                    d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
-                                  ></path>
-                                </svg>
+                                Delete
                               </button>
                             </td>
                           </tr>
@@ -2248,7 +2270,7 @@ export default function ManualEmailPage() {
             </div>
           )}
 
-          {/* Scheduled Emails Tab */}
+          {/* ==================== SCHEDULED TAB ==================== */}
           {activeTab === "scheduled" && (
             <ScheduledEmailsTab
               customers={customers}
@@ -2261,49 +2283,36 @@ export default function ManualEmailPage() {
 
       {/* Preview Modal */}
       {previewOpen && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-50 p-4 transition-opacity">
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
           <div className="bg-white rounded-xl max-w-4xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex justify-between items-center bg-slate-50">
+            <div className="px-6 py-4 border-b border-slate-200 flex justify-between items-center bg-slate-50">
               <div>
                 <h3 className="text-lg font-bold text-slate-900">
                   Email Preview
                 </h3>
                 {previewLocation && previewLocation !== "unknown" && (
-                  <p className="text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-2">
-                    <span>📍 {getLocationDisplay(previewLocation)}</span>
-                    <span>•</span>
-                    <span>{previewSenderInfo}</span>
+                  <p className="text-xs text-slate-500 mt-1">
+                    📍 {getLocationDisplay(previewLocation)} •{" "}
+                    {previewSenderInfo}
                   </p>
                 )}
               </div>
               <button
                 onClick={() => setPreviewOpen(false)}
-                className="text-slate-400 hover:text-slate-700 p-1.5 rounded-md hover:bg-slate-200 transition-colors"
+                className="text-slate-400 hover:text-slate-700"
               >
-                <svg
-                  className="w-5 h-5"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth="2"
-                    d="M6 18L18 6M6 6l12 12"
-                  ></path>
-                </svg>
+                ✕
               </button>
             </div>
-            <div className="p-4 sm:p-6 overflow-y-auto flex-1 bg-slate-100">
+            <div className="p-6 overflow-y-auto flex-1 bg-slate-100">
               <div className="bg-white mx-auto shadow-sm max-w-3xl rounded-lg overflow-hidden border border-slate-200">
                 <div dangerouslySetInnerHTML={{ __html: previewHtml }} />
               </div>
             </div>
-            <div className="px-4 sm:px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end">
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end">
               <button
                 onClick={() => setPreviewOpen(false)}
-                className="w-full sm:w-auto px-5 py-2 bg-white border border-slate-300 text-slate-700 rounded-lg font-semibold text-sm hover:bg-slate-50 transition-colors"
+                className="px-5 py-2 bg-white border border-slate-300 text-slate-700 rounded-lg font-semibold text-sm"
               >
                 Close Preview
               </button>
@@ -2314,42 +2323,30 @@ export default function ManualEmailPage() {
 
       {/* Save Template Dialog */}
       {showTemplateDialog && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-50 p-4 transition-opacity">
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
           <div className="bg-white rounded-xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex justify-between items-center">
+            <div className="px-6 py-4 border-b border-slate-200 flex justify-between items-center">
               <h3 className="text-lg font-bold text-slate-900">
                 Save New Template
               </h3>
               <button
                 onClick={() => setShowTemplateDialog(false)}
-                className="text-slate-400 hover:text-slate-700 p-1.5 rounded-md hover:bg-slate-200 transition-colors"
+                className="text-slate-400 hover:text-slate-700"
               >
-                <svg
-                  className="w-5 h-5"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth="2"
-                    d="M6 18L18 6M6 6l12 12"
-                  ></path>
-                </svg>
+                ✕
               </button>
             </div>
 
-            <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-5">
+            <div className="p-6 overflow-y-auto flex-1 space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Template Name <span className="text-red-500">*</span>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Template Name *
                   </label>
                   <input
                     type="text"
                     placeholder="e.g., Monthly Reminder"
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                     value={newTemplate.name}
                     onChange={(e) =>
                       setNewTemplate({ ...newTemplate, name: e.target.value })
@@ -2357,13 +2354,13 @@ export default function ManualEmailPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Category
                   </label>
                   <input
                     type="text"
                     placeholder="e.g., Billing, Maintenance"
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                     value={newTemplate.category}
                     onChange={(e) =>
                       setNewTemplate({
@@ -2376,13 +2373,13 @@ export default function ManualEmailPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Subject <span className="text-red-500">*</span>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Subject *
                 </label>
                 <input
                   type="text"
                   placeholder="Enter email subject..."
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   value={newTemplate.subject}
                   onChange={(e) =>
                     setNewTemplate({ ...newTemplate, subject: e.target.value })
@@ -2391,8 +2388,8 @@ export default function ManualEmailPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Message Body <span className="text-red-500">*</span>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Message Body *
                 </label>
                 <RichTextEditor
                   value={newTemplate.message}
@@ -2408,7 +2405,7 @@ export default function ManualEmailPage() {
               <label className="flex items-center cursor-pointer p-3 border border-slate-200 rounded-lg bg-slate-50">
                 <input
                   type="checkbox"
-                  className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
+                  className="w-4 h-4 text-blue-600"
                   checked={newTemplate.includeBillingDefault}
                   onChange={(e) =>
                     setNewTemplate({
@@ -2417,50 +2414,23 @@ export default function ManualEmailPage() {
                     })
                   }
                 />
-                <span className="ml-2 text-sm font-medium text-slate-800">
+                <span className="ml-2 text-sm text-slate-800">
                   Include billing by default when using this template
                 </span>
               </label>
-
-              {newTemplate.message && (
-                <div className="mt-4 border border-slate-200 rounded-lg overflow-hidden">
-                  <div className="bg-slate-100 px-4 py-2 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
-                    Live Preview
-                  </div>
-                  <div className="p-4 bg-white">
-                    <div
-                      className="text-sm text-slate-700 prose prose-sm max-w-none"
-                      dangerouslySetInnerHTML={{ __html: newTemplate.message }}
-                    />
-                  </div>
-                </div>
-              )}
             </div>
 
-            <div className="px-4 sm:px-6 py-4 border-t border-slate-200 bg-slate-50 flex flex-col sm:flex-row justify-end gap-3">
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-3">
               <button
                 onClick={() => setShowTemplateDialog(false)}
-                className="w-full sm:w-auto px-5 py-2 bg-white border border-slate-300 text-slate-700 rounded-lg font-semibold text-sm hover:bg-slate-50 transition-colors"
+                className="px-5 py-2 bg-white border border-slate-300 text-slate-700 rounded-lg font-semibold text-sm"
               >
                 Cancel
               </button>
               <button
                 onClick={handleSaveTemplate}
-                className="w-full sm:w-auto px-5 py-2 bg-blue-600 text-white rounded-lg font-semibold text-sm hover:bg-blue-700 shadow-sm transition-colors flex items-center justify-center gap-2"
+                className="px-5 py-2 bg-blue-600 text-white rounded-lg font-semibold text-sm hover:bg-blue-700"
               >
-                <svg
-                  className="w-4 h-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth="2"
-                    d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"
-                  ></path>
-                </svg>
                 Save Template
               </button>
             </div>
@@ -2468,11 +2438,11 @@ export default function ManualEmailPage() {
         </div>
       )}
 
-      {/* EDIT TEMPLATE DIALOG */}
+      {/* Edit Template Dialog */}
       {showEditTemplateDialog && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-50 p-4 transition-opacity">
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
           <div className="bg-white rounded-xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex justify-between items-center bg-slate-50">
+            <div className="px-6 py-4 border-b border-slate-200 flex justify-between items-center">
               <h3 className="text-lg font-bold text-slate-900">
                 Edit Template
               </h3>
@@ -2481,33 +2451,21 @@ export default function ManualEmailPage() {
                   setShowEditTemplateDialog(false);
                   setEditingTemplate(null);
                 }}
-                className="text-slate-400 hover:text-slate-700 p-1.5 rounded-md hover:bg-slate-200 transition-colors"
+                className="text-slate-400 hover:text-slate-700"
               >
-                <svg
-                  className="w-5 h-5"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth="2"
-                    d="M6 18L18 6M6 6l12 12"
-                  ></path>
-                </svg>
+                ✕
               </button>
             </div>
 
-            <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-5">
+            <div className="p-6 overflow-y-auto flex-1 space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Template Name <span className="text-red-500">*</span>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Template Name *
                   </label>
                   <input
                     type="text"
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                     value={editTemplateData.name}
                     onChange={(e) =>
                       setEditTemplateData({
@@ -2518,12 +2476,12 @@ export default function ManualEmailPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Category
                   </label>
                   <input
                     type="text"
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                     value={editTemplateData.category}
                     onChange={(e) =>
                       setEditTemplateData({
@@ -2536,12 +2494,12 @@ export default function ManualEmailPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Subject <span className="text-red-500">*</span>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Subject *
                 </label>
                 <input
                   type="text"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                   value={editTemplateData.subject}
                   onChange={(e) =>
                     setEditTemplateData({
@@ -2553,8 +2511,8 @@ export default function ManualEmailPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Message Body <span className="text-red-500">*</span>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Message Body *
                 </label>
                 <RichTextEditor
                   value={editTemplateData.richTextContent}
@@ -2574,7 +2532,7 @@ export default function ManualEmailPage() {
               <label className="flex items-center cursor-pointer p-3 border border-slate-200 rounded-lg bg-slate-50">
                 <input
                   type="checkbox"
-                  className="w-4 h-4 text-blue-600 border-slate-300 rounded focus:ring-blue-500"
+                  className="w-4 h-4 text-blue-600"
                   checked={editTemplateData.includeBillingDefault}
                   onChange={(e) =>
                     setEditTemplateData({
@@ -2583,55 +2541,26 @@ export default function ManualEmailPage() {
                     })
                   }
                 />
-                <span className="ml-2 text-sm font-medium text-slate-800">
+                <span className="ml-2 text-sm text-slate-800">
                   Include billing by default when using this template
                 </span>
               </label>
-
-              {editTemplateData.richTextContent && (
-                <div className="mt-4 border border-slate-200 rounded-lg overflow-hidden">
-                  <div className="bg-slate-100 px-4 py-2 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
-                    Live Preview
-                  </div>
-                  <div className="p-4 bg-white">
-                    <div
-                      className="text-sm text-slate-700 prose prose-sm max-w-none"
-                      dangerouslySetInnerHTML={{
-                        __html: editTemplateData.richTextContent,
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
             </div>
 
-            <div className="px-4 sm:px-6 py-4 border-t border-slate-200 bg-slate-50 flex flex-col sm:flex-row justify-end gap-3">
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-3">
               <button
                 onClick={() => {
                   setShowEditTemplateDialog(false);
                   setEditingTemplate(null);
                 }}
-                className="w-full sm:w-auto px-5 py-2 bg-white border border-slate-300 text-slate-700 rounded-lg font-semibold text-sm hover:bg-slate-50 transition-colors"
+                className="px-5 py-2 bg-white border border-slate-300 text-slate-700 rounded-lg font-semibold text-sm"
               >
                 Cancel
               </button>
               <button
                 onClick={handleUpdateTemplate}
-                className="w-full sm:w-auto px-5 py-2 bg-blue-600 text-white rounded-lg font-semibold text-sm hover:bg-blue-700 shadow-sm transition-colors flex items-center justify-center gap-2"
+                className="px-5 py-2 bg-blue-600 text-white rounded-lg font-semibold text-sm hover:bg-blue-700"
               >
-                <svg
-                  className="w-4 h-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth="2"
-                    d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"
-                  ></path>
-                </svg>
                 Update Template
               </button>
             </div>
